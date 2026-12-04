@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build output
+.next/
+dist/
+out/
+build/
+*.tsbuildinfo
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Test + tooling artifacts
+coverage/
+.vitest/
+test-results/
+.pgdata/
+.tmp/
+logs/
+*.log
+
+# Backups (never commit database dumps)
+backups/*.dump
+backups/*.enc
+backups/*.sql
+infrastructure/backups/data/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json

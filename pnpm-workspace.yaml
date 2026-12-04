@@ -1,0 +1,18 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+engineStrict: false
+linkWorkspacePackages: true
+
+# pnpm 12 blocks lifecycle scripts unless explicitly approved. Only packages
+# that ship native binaries and need their install step are approved.
+allowBuilds:
+  esbuild: true
+  "@embedded-postgres/linux-x64": true
+
+# pnpm's supply-chain policy: packages published too recently are not resolved
+# unless explicitly excluded. These were selected during initial setup.
+minimumReleaseAgeExclude:
+  - lucide-react@1.87.0
+  - prettier@3.10.2
