@@ -1,0 +1,21 @@
+{
+  "name": "@guardian/permissions",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@guardian/shared": "workspace:*",
+    "@guardian/config": "workspace:*",
+    "@guardian/database": "workspace:*",
+    "drizzle-orm": "0.45.4"
+  },
+  "devDependencies": {}
+}

@@ -1,0 +1,14 @@
+{
+  "name": "@guardian/config",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": { "typecheck": "tsc --noEmit -p tsconfig.json" },
+  "dependencies": { "zod": "4.6.7", "dotenv": "18.0.10", "@guardian/shared": "workspace:*" },
+  "devDependencies": {}
+}

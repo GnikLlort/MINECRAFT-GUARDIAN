@@ -1,0 +1,105 @@
+import { and, eq, gt, isNull, lt, sql } from "drizzle-orm";
+import type { DbExecutor } from "../client.js";
+import { dashboardSessions } from "../schema/core.js";
+
+export type SessionRow = typeof dashboardSessions.$inferSelect;
+
+export interface CreateSessionInput {
+  tokenHash: string;
+  userId: string;
+  discordId: string;
+  csrfToken: string;
+  ipAddress?: string | null;
+  userAgent?: string | null;
+  ttlMs: number;
+}
+
+export async function createSession(db: DbExecutor, input: CreateSessionInput): Promise<SessionRow> {
+  const rows = await db
+    .insert(dashboardSessions)
+    .values({
+      tokenHash: input.tokenHash,
+      userId: input.userId,
+      discordId: input.discordId,
+      csrfToken: input.csrfToken,
+      ipAddress: input.ipAddress ?? null,
+      userAgent: input.userAgent ?? null,
+      expiresAt: new Date(Date.now() + input.ttlMs),
+    })
+    .returning();
+  const row = rows[0];
+  if (!row) throw new Error("createSession returned no row");
+  return row;
+}
+
+/**
+ * Looks up a session by token hash and slides its expiry forward.
+ * Returns null for unknown, revoked or expired tokens.
+ */
+export async function findActiveSessionByTokenHash(
+  db: DbExecutor,
+  tokenHash: string,
+  ttlMs: number,
+  now = new Date(),
+): Promise<SessionRow | null> {
+  const rows = await db
+    .update(dashboardSessions)
+    .set({ lastActiveAt: now, expiresAt: new Date(now.getTime() + ttlMs) })
+    .where(
+      and(
+        eq(dashboardSessions.tokenHash, tokenHash),
+        isNull(dashboardSessions.revokedAt),
+        gt(dashboardSessions.expiresAt, now),
+      ),
+    )
+    .returning();
+  return rows[0] ?? null;
+}
+
+export async function revokeSession(db: DbExecutor, sessionId: string, reason: string): Promise<boolean> {
+  const rows = await db
+    .update(dashboardSessions)
+    .set({ revokedAt: new Date(), revokedReason: reason })
+    .where(and(eq(dashboardSessions.id, sessionId), isNull(dashboardSessions.revokedAt)))
+    .returning({ id: dashboardSessions.id });
+  return rows.length > 0;
+}
+
+export async function revokeSessionsForDiscordId(db: DbExecutor, discordId: string, reason: string): Promise<number> {
+  const rows = await db
+    .update(dashboardSessions)
+    .set({ revokedAt: new Date(), revokedReason: reason })
+    .where(and(eq(dashboardSessions.discordId, discordId), isNull(dashboardSessions.revokedAt)))
+    .returning({ id: dashboardSessions.id });
+  return rows.length;
+}
+
+export async function listActiveSessionsForDiscordId(db: DbExecutor, discordId: string): Promise<SessionRow[]> {
+  return db
+    .select()
+    .from(dashboardSessions)
+    .where(
+      and(
+        eq(dashboardSessions.discordId, discordId),
+        isNull(dashboardSessions.revokedAt),
+        gt(dashboardSessions.expiresAt, new Date()),
+      ),
+    );
+}
+
+/** Deletes sessions that expired more than `graceMs` ago. */
+export async function pruneExpiredSessions(db: DbExecutor, graceMs = 7 * 24 * 3600_000): Promise<number> {
+  const rows = await db
+    .delete(dashboardSessions)
+    .where(lt(dashboardSessions.expiresAt, new Date(Date.now() - graceMs)))
+    .returning({ id: dashboardSessions.id });
+  return rows.length;
+}
+
+export async function countActiveSessions(db: DbExecutor): Promise<number> {
+  const rows = await db
+    .select({ value: sql<number>`count(*)::int` })
+    .from(dashboardSessions)
+    .where(and(isNull(dashboardSessions.revokedAt), gt(dashboardSessions.expiresAt, new Date())));
+  return rows[0]?.value ?? 0;
+}

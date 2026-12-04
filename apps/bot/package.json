@@ -1,0 +1,30 @@
+{
+  "name": "@guardian/bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "register-commands": "tsx src/register-commands.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "discord.js": "14.28.1",
+    "zod": "4.6.7",
+    "dotenv": "18.0.10",
+    "tsx": "4.23.15",
+    "@guardian/shared": "workspace:*",
+    "@guardian/config": "workspace:*",
+    "@guardian/database": "workspace:*",
+    "@guardian/discord": "workspace:*",
+    "@guardian/permissions": "workspace:*",
+    "@guardian/security": "workspace:*",
+    "@guardian/moderation": "workspace:*",
+    "@guardian/minecraft": "workspace:*",
+    "@guardian/community": "workspace:*",
+    "@guardian/notifications": "workspace:*",
+    "@guardian/analytics": "workspace:*"
+  },
+  "devDependencies": {}
+}
