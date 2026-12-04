@@ -14,7 +14,7 @@ import {
   type Database,
 } from "@guardian/database";
 import { MinecraftMonitor } from "@guardian/minecraft";
-import { NotificationService } from "@guardian/notifications";
+import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { SecurityConfigService, VerificationService } from "@guardian/security";
 import { ExternalServiceError, NotFoundError, createLogger, sleep } from "@guardian/shared";
 import { eq } from "drizzle-orm";
@@ -72,10 +72,11 @@ function makeHarness(): Harness {
   discord.addChannel({ id: CHANNEL, name: "alerts", type: 0 });
   const settings = new SettingsRepository(db, 0);
   const notifications = new NotificationService(db, discord, logger);
+  const dispatcher = new NotificationRouter({ db, notifications, logger });
   const ping = { online: true };
   const monitor = new MinecraftMonitor({
     db,
-    notifications,
+    dispatcher,
     logger,
     ping: async () =>
       ping.online
@@ -99,15 +100,15 @@ function makeHarness(): Harness {
     db,
     discord,
     settings,
-    notifications,
+    dispatcher,
     logger,
     ownerDiscordId: OWNER,
     publicBaseUrl: "http://localhost:3000",
     turnstileSecretKey: "",
     expectedHostname: "localhost",
   });
-  const engagement = new EngagementService({ db, discord, settings, logger, guildId: GUILD });
-  const giveaways = new GiveawayService({ db, discord, settings, logger, guildId: GUILD });
+  const engagement = new EngagementService({ db, discord, settings, logger, guildId: GUILD, dispatcher });
+  const giveaways = new GiveawayService({ db, discord, settings, logger, guildId: GUILD, dispatcher });
   const enqueued: Harness["enqueued"] = [];
   const deps: JobDependencies = {
     db,
@@ -117,6 +118,7 @@ function makeHarness(): Harness {
     guildId: GUILD,
     monitor,
     notifications,
+    dispatcher,
     verification,
     giveaways,
     engagement,
@@ -166,7 +168,7 @@ describe("minecraft jobs", () => {
     await seedServer({ name: "Disabled", enabled: false });
 
     const result = await createJobRunner(deps)(QUEUE.minecraftDispatch, {});
-    expect(result).toEqual({ servers: 1, queued: 1 });
+    expect(result).toEqual({ servers: 1, queued: 1, maintenance: { started: 0, ended: 0, skipped: 0 } });
     expect(enqueued).toEqual([
       { queue: QUEUE.minecraftCheck, payload: { serverId: due }, options: { singletonKey: due, singletonSeconds: 60 } },
     ]);
@@ -338,7 +340,7 @@ describe("notifications.retry", () => {
       [CHANNEL, MISSING_CHANNEL],
     );
 
-    expect(await run(QUEUE.notificationsRetry, {})).toEqual({ attempted: 2 });
+    expect(await run(QUEUE.notificationsRetry, {})).toEqual({ attempted: 2, statusUpdates: 0 });
     expect(discord.messages.map((message) => message.payload.content)).toEqual(["one"]);
     const rows = await db.select().from(notificationDeliveries).orderBy(notificationDeliveries.dedupeKey);
     expect(rows.map((row) => row.status)).toEqual(["sent", "failed", "sent", "pending"]);
@@ -385,6 +387,8 @@ describe("community.expire", () => {
       pollsClosed: 1,
       announcements: 2,
       announcementsSent: 1,
+      giveawayReminders: 0,
+      eventReminders: 0,
       failed: 1,
     });
     expect(discord.callsTo("removeMemberRole")).toHaveLength(1);
@@ -526,7 +530,7 @@ describe("backup jobs", () => {
     expect(record?.sizeBytes).toBe(Number(created.sizeBytes));
     expect(record?.checksumSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(record?.retentionExpiresAt?.getTime()).toBeGreaterThan(Date.now() + 29 * DAY);
-    expect(record?.metadata).toMatchObject({ tables: 55, rows: 2 });
+    expect(record?.metadata).toMatchObject({ tables: 58, rows: 2 });
     const audit = await db.select().from(auditLogs).where(eq(auditLogs.action, "backup.created"));
     expect(audit[0]?.actorType).toBe("system");
 

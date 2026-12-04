@@ -24,9 +24,9 @@ import {
   type Database,
 } from "@guardian/database";
 import { isDue, type MinecraftMonitor } from "@guardian/minecraft";
-import { buildEmbed, pruneNotificationDeliveries, type NotificationService } from "@guardian/notifications";
+import { pruneNotificationDeliveries, type NotificationDispatcher, type NotificationService } from "@guardian/notifications";
 import type { VerificationService } from "@guardian/security";
-import { ForbiddenError, NotFoundError, type DiscordGateway, type Logger } from "@guardian/shared";
+import { NotFoundError, type DiscordGateway, type Logger } from "@guardian/shared";
 import { eq, inArray } from "drizzle-orm";
 import { PAYLOADS, QUEUE, type BackupCreatePayload, type MinecraftCheckPayload, type QueueName } from "./queues.js";
 
@@ -46,6 +46,8 @@ export interface JobDependencies {
   guildId: string;
   monitor: MinecraftMonitor;
   notifications: NotificationService;
+  /** Routes every notification to the channel configured for its category. */
+  dispatcher: NotificationDispatcher;
   verification: VerificationService;
   giveaways: GiveawayService;
   engagement: EngagementService;
@@ -97,7 +99,9 @@ export async function dispatchMinecraftChecks(deps: JobDependencies): Promise<Re
     );
     if (id) queued += 1;
   }
-  return { servers: servers.length, queued };
+  // Maintenance notices do not depend on a server being due for a check.
+  const maintenance = await deps.monitor.announceMaintenance(now);
+  return { servers: servers.length, queued, maintenance };
 }
 
 export async function runMinecraftCheck(
@@ -206,7 +210,10 @@ export async function expireSecurity(deps: JobDependencies): Promise<Record<stri
 
 export async function retryNotifications(deps: JobDependencies): Promise<Record<string, unknown>> {
   const attempted = await deps.notifications.deliverPending(100);
-  return { attempted };
+  // Daily status summaries are de-duplicated per server per day, so calling
+  // this more often than the schedule costs nothing.
+  const statusUpdates = await deps.monitor.sendStatusUpdates(currentTime(deps));
+  return { attempted, statusUpdates };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -250,16 +257,7 @@ export async function expireCommunity(deps: JobDependencies): Promise<Record<str
     try {
       const { poll: closed, results } = await deps.engagement.closePoll(poll.id);
       pollsClosed += 1;
-      const fields = closed.options.map((option) => ({
-        name: option.label,
-        value: `${results[option.id] ?? 0} vote(s)`,
-        inline: true,
-      }));
-      await deps.discord
-        .sendChannelMessage(closed.channelId, {
-          embeds: [buildEmbed({ title: "Poll closed", description: closed.question, fields, timestamp: now })],
-        })
-        .catch((error: unknown) => deps.logger.warn({ err: error, pollId: poll.id }, "poll result message failed"));
+      await deps.engagement.announcePollResults(closed, results);
     } catch (error) {
       failed += 1;
       deps.logger.error({ err: error, pollId: poll.id }, "closing poll failed");
@@ -269,24 +267,39 @@ export async function expireCommunity(deps: JobDependencies): Promise<Record<str
   const announcements = await listDueAnnouncements(deps.db, now);
   let announcementsSent = 0;
   for (const announcement of announcements) {
-    try {
-      await deps.discord.sendChannelMessage(announcement.channelId, { content: announcement.content });
+    // The channel was chosen for this announcement, so it overrides the
+    // category default. A disabled category leaves the row pending.
+    const outcome = await deps.dispatcher.dispatch({
+      category: "community.event",
+      kind: "community.announcement",
+      dedupeKey: `announcement:${announcement.id}`,
+      subject: announcement.content.slice(0, 100),
+      channelOverride: announcement.channelId,
+      payload: { content: announcement.content },
+    });
+    if (outcome.status === "sent" || outcome.status === "queued" || outcome.status === "deduplicated") {
       await updateAnnouncement(deps.db, announcement.id, { status: "sent", sentAt: now, errorMessage: null });
       announcementsSent += 1;
-    } catch (error) {
-      // A channel that is gone or forbidden will never work; anything else
-      // (rate limits, outages) is transient and stays pending for the next run.
-      const permanent = error instanceof NotFoundError || error instanceof ForbiddenError;
-      if (permanent) {
-        await updateAnnouncement(deps.db, announcement.id, {
-          status: "failed",
-          errorMessage: describe(error).slice(0, 500),
-        });
-      }
+    } else if (outcome.status === "failed") {
+      // A channel that is gone or forbidden will never work.
+      await updateAnnouncement(deps.db, announcement.id, {
+        status: "failed",
+        errorMessage: (outcome.error ?? "Delivery failed").slice(0, 500),
+      });
       failed += 1;
-      deps.logger.error({ err: error, announcementId: announcement.id, permanent }, "sending announcement failed");
     }
   }
+
+  const [giveawayReminders, eventReminders] = await Promise.all([
+    deps.giveaways.sendEndingReminders(now).catch((error: unknown) => {
+      deps.logger.error({ err: error }, "giveaway reminders failed");
+      return 0;
+    }),
+    deps.engagement.sendEventReminders(now).catch((error: unknown) => {
+      deps.logger.error({ err: error }, "event reminders failed");
+      return 0;
+    }),
+  ]);
 
   return {
     roles: roles.length,
@@ -296,6 +309,8 @@ export async function expireCommunity(deps: JobDependencies): Promise<Record<str
     pollsClosed,
     announcements: announcements.length,
     announcementsSent,
+    giveawayReminders,
+    eventReminders,
     failed,
   };
 }

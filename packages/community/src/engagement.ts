@@ -3,25 +3,39 @@ import {
   achievements as achievementsTable,
   addXp,
   castPollVote,
+  createEvent,
   createPoll,
+  createSuggestion,
   findRoleConfigsForMessage,
   getLevelLeaderboard,
   getLevelProfile,
   getPoll,
   getPollResults,
+  getStarboardEntry,
+  getSuggestion,
   grantAchievement,
   levelProfiles,
   listAchievements,
+  listEventsStartingSoon,
   listMemberAchievements,
+  listSuggestions,
   recordMessage,
+  updateEvent,
   updatePoll,
+  updateSuggestion,
+  upsertStarboardEntry,
+  voteSuggestion,
   type AchievementRow,
   type Database,
+  type EventRow,
   type LevelProfileRow,
   type PollRow,
   type RoleConfigRow,
   type SettingsRepository,
+  type StarboardEntryRow,
+  type SuggestionRow,
 } from "@guardian/database";
+import { EMBED_COLORS, buildEmbed, type NotificationDispatcher } from "@guardian/notifications";
 import { NotFoundError, ValidationError, sanitizePlainText, type DiscordGateway, type Logger } from "@guardian/shared";
 import { COMMUNITY_SETTINGS_KEY, CommunityConfigSchema, type CommunityConfig } from "./config.js";
 
@@ -31,6 +45,8 @@ export interface EngagementServiceOptions {
   settings: SettingsRepository;
   logger: Logger;
   guildId: string;
+  /** Resolves the destination of every community notification. */
+  dispatcher: NotificationDispatcher;
   /**
    * Pays a reward through the economy. Runs after the database transaction
    * has committed, so a failed payment never rolls XP back.
@@ -107,14 +123,18 @@ export class EngagementService {
     if (reward > 0) {
       await this.payReward(discordId, reward, `levelup:${discordId}:${newLevel}`, `Level ${newLevel} reward`);
     }
-    if (config.levels.announceChannelId) {
-      await this.options.discord
-        .sendChannelMessage(config.levels.announceChannelId, {
+    await this.options.dispatcher
+      .dispatch({
+        category: "community.level_up",
+        dedupeKey: `levelup:${discordId}:${newLevel}`,
+        subject: discordId,
+        fallbackChannelId: config.levels.announceChannelId,
+        payload: {
           content: `<@${discordId}> reached level ${newLevel}!`,
           allowedMentions: { users: [discordId] },
-        })
-        .catch((error: unknown) => this.options.logger.warn({ err: error, discordId }, "level-up announcement failed"));
-    }
+        },
+      })
+      .catch((error: unknown) => this.options.logger.warn({ err: error, discordId }, "level-up announcement failed"));
     return { level: newLevel, reward };
   }
 
@@ -186,7 +206,7 @@ export class EngagementService {
     if (input.endsAt && input.endsAt.getTime() <= this.now().getTime()) {
       throw new ValidationError("A poll must end in the future");
     }
-    return createPoll(this.options.db, {
+    const poll = await createPoll(this.options.db, {
       guildId: this.options.guildId,
       channelId: input.channelId,
       question,
@@ -196,6 +216,48 @@ export class EngagementService {
       endsAt: input.endsAt ?? null,
       createdBy: input.createdBy,
     });
+    await this.options.dispatcher
+      .dispatch({
+        category: "community.poll",
+        dedupeKey: `poll:${poll.id}`,
+        subject: question,
+        fallbackChannelId: poll.channelId,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: "New poll",
+              description: question,
+              color: EMBED_COLORS.info,
+              fields: [
+                { name: "Options", value: poll.options.map((option, index) => `${index + 1}. ${option.label}`).join("\n").slice(0, 1024) },
+                ...(poll.endsAt ? [{ name: "Ends", value: `<t:${Math.floor(poll.endsAt.getTime() / 1000)}:R>` }] : []),
+              ],
+            }),
+          ],
+        },
+      })
+      .catch((error: unknown) => this.options.logger.warn({ err: error, pollId: poll.id }, "poll announcement failed"));
+    return poll;
+  }
+
+  /** Announces the result of a closed poll. Called by the worker. */
+  async announcePollResults(poll: PollRow, results: Record<string, number>): Promise<void> {
+    const fields = poll.options.map((option) => ({
+      name: option.label.slice(0, 256),
+      value: `${results[option.id] ?? 0} vote(s)`,
+      inline: true,
+    }));
+    await this.options.dispatcher
+      .dispatch({
+        category: "community.poll_results",
+        dedupeKey: `poll-results:${poll.id}`,
+        subject: poll.question,
+        fallbackChannelId: poll.channelId,
+        payload: {
+          embeds: [buildEmbed({ title: "Poll closed", description: poll.question, color: EMBED_COLORS.neutral, fields })],
+        },
+      })
+      .catch((error: unknown) => this.options.logger.warn({ err: error, pollId: poll.id }, "poll result message failed"));
   }
 
   /** Replaces the member's votes and returns the new tally. */
@@ -218,6 +280,208 @@ export class EngagementService {
 
   results(pollId: string): Promise<Record<string, number>> {
     return getPollResults(this.options.db, pollId);
+  }
+
+  /* ----------------------------- suggestions ------------------------------ */
+
+  async submitSuggestion(input: { authorId: string; content: string }): Promise<SuggestionRow> {
+    const config = await this.getConfig();
+    const content = sanitizePlainText(input.content, 1000);
+    if (content.length < 5) throw new ValidationError("A suggestion must be at least 5 characters");
+    const suggestion = await createSuggestion(this.options.db, {
+      guildId: this.options.guildId,
+      channelId: config.suggestions.channelId,
+      authorDiscordId: input.authorId,
+      content,
+    });
+    await this.options.dispatcher
+      .dispatch({
+        category: "community.suggestion",
+        dedupeKey: `suggestion:${suggestion.id}`,
+        subject: content.slice(0, 100),
+        fallbackChannelId: config.suggestions.channelId,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: "New suggestion",
+              description: content,
+              color: EMBED_COLORS.info,
+              fields: [{ name: "From", value: `<@${input.authorId}>`, inline: true }],
+            }),
+          ],
+        },
+      })
+      .catch((error: unknown) => this.options.logger.warn({ err: error, suggestionId: suggestion.id }, "suggestion announcement failed"));
+    return suggestion;
+  }
+
+  async reviewSuggestion(input: {
+    suggestionId: string;
+    reviewerId: string;
+    status: "approved" | "denied" | "implemented" | "considered";
+    response?: string;
+  }): Promise<SuggestionRow> {
+    const existing = await getSuggestion(this.options.db, input.suggestionId);
+    if (!existing) throw new NotFoundError("Suggestion not found");
+    if (existing.status !== "pending") throw new ValidationError("This suggestion has already been reviewed");
+    const response = input.response ? sanitizePlainText(input.response, 500) : null;
+    const updated = await updateSuggestion(this.options.db, existing.id, {
+      status: input.status,
+      staffResponse: response,
+      reviewedBy: input.reviewerId,
+      reviewedAt: this.now(),
+    });
+    if (!updated) throw new NotFoundError("Suggestion not found");
+    const config = await this.getConfig();
+    await this.options.dispatcher
+      .dispatch({
+        category: "community.suggestion_status",
+        dedupeKey: `suggestion-status:${updated.id}`,
+        subject: existing.content.slice(0, 100),
+        fallbackChannelId: config.suggestions.channelId ?? existing.channelId,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: `Suggestion ${input.status}`,
+              description: existing.content,
+              color: input.status === "approved" || input.status === "implemented" ? EMBED_COLORS.success : EMBED_COLORS.neutral,
+              fields: [
+                { name: "From", value: `<@${existing.authorDiscordId}>`, inline: true },
+                { name: "Reviewed by", value: `<@${input.reviewerId}>`, inline: true },
+                ...(response ? [{ name: "Response", value: response }] : []),
+              ],
+            }),
+          ],
+        },
+      })
+      .catch((error: unknown) => this.options.logger.warn({ err: error, suggestionId: updated.id }, "suggestion status message failed"));
+    return updated;
+  }
+
+  async voteSuggestion(suggestionId: string, discordId: string, value: 1 | -1): Promise<SuggestionRow> {
+    return this.options.db.transaction((tx) => voteSuggestion(tx, suggestionId, discordId, value));
+  }
+
+  listSuggestions(filters: Parameters<typeof listSuggestions>[1]) {
+    return listSuggestions(this.options.db, filters);
+  }
+
+  /* ------------------------------ starboard ------------------------------- */
+
+  /**
+   * Records the star count of a message and posts it to the starboard the
+   * first time it reaches the threshold.
+   */
+  async handleStar(input: {
+    sourceChannelId: string;
+    sourceMessageId: string;
+    authorDiscordId: string;
+    stars: number;
+    content: string;
+  }): Promise<StarboardEntryRow | null> {
+    const config = await this.getConfig();
+    if (!config.starboard.enabled) return null;
+    const entry = await upsertStarboardEntry(this.options.db, {
+      guildId: this.options.guildId,
+      sourceChannelId: input.sourceChannelId,
+      sourceMessageId: input.sourceMessageId,
+      authorDiscordId: input.authorDiscordId,
+      stars: input.stars,
+    });
+    if (input.stars < config.starboard.threshold) return entry;
+    // Already posted, or not posted yet: the de-duplication key makes the
+    // announcement happen once per message however often stars change.
+    await this.options.dispatcher
+      .dispatch({
+        category: "community.starboard",
+        dedupeKey: `starboard:${input.sourceMessageId}`,
+        subject: `Message ${input.sourceMessageId}`,
+        fallbackChannelId: config.starboard.channelId,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: `${config.starboard.emoji} ${input.stars}`,
+              description: input.content.slice(0, 4096) || "(no text)",
+              color: EMBED_COLORS.warning,
+              fields: [
+                { name: "Author", value: `<@${input.authorDiscordId}>`, inline: true },
+                { name: "Channel", value: `<#${input.sourceChannelId}>`, inline: true },
+              ],
+            }),
+          ],
+        },
+      })
+      .catch((error: unknown) => this.options.logger.warn({ err: error, messageId: input.sourceMessageId }, "starboard post failed"));
+    return entry;
+  }
+
+  starboardEntry(sourceMessageId: string): Promise<StarboardEntryRow | null> {
+    return getStarboardEntry(this.options.db, sourceMessageId);
+  }
+
+  /* -------------------------------- events -------------------------------- */
+
+  async createEvent(input: {
+    title: string;
+    description?: string | null;
+    location?: string | null;
+    startsAt: Date;
+    endsAt?: Date | null;
+    channelId?: string | null;
+    createdBy: string;
+  }): Promise<EventRow> {
+    const title = sanitizePlainText(input.title, 100);
+    if (title.length < 3) throw new ValidationError("Title must be at least 3 characters");
+    if (input.startsAt.getTime() <= this.now().getTime()) throw new ValidationError("An event must start in the future");
+    if (input.endsAt && input.endsAt.getTime() <= input.startsAt.getTime()) {
+      throw new ValidationError("The event must end after it starts");
+    }
+    return createEvent(this.options.db, {
+      guildId: this.options.guildId,
+      channelId: input.channelId ?? null,
+      title,
+      description: input.description ? sanitizePlainText(input.description, 1000) : null,
+      location: input.location ? sanitizePlainText(input.location, 200) : null,
+      startsAt: input.startsAt,
+      endsAt: input.endsAt ?? null,
+      createdBy: input.createdBy,
+    });
+  }
+
+  /**
+   * Reminds members about events that start within the next hour. Each event
+   * is reminded once; `reminderSentAt` records that.
+   */
+  async sendEventReminders(now = this.now()): Promise<number> {
+    const due = await listEventsStartingSoon(this.options.db, now, new Date(now.getTime() + 3_600_000));
+    let sent = 0;
+    for (const event of due) {
+      const outcome = await this.options.dispatcher.dispatch({
+        category: "community.event",
+        kind: "community.event_reminder",
+        dedupeKey: `event-reminder:${event.id}`,
+        subject: event.title,
+        fallbackChannelId: event.channelId,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: `Starting soon: ${event.title}`,
+              description: event.description ?? undefined,
+              color: EMBED_COLORS.info,
+              fields: [
+                { name: "Starts", value: `<t:${Math.floor(event.startsAt.getTime() / 1000)}:R>`, inline: true },
+                ...(event.location ? [{ name: "Location", value: event.location, inline: true }] : []),
+              ],
+            }),
+          ],
+        },
+      });
+      if (outcome.status === "sent" || outcome.status === "queued" || outcome.status === "deduplicated") {
+        await updateEvent(this.options.db, event.id, { reminderSentAt: now });
+        sent += 1;
+      }
+    }
+    return sent;
   }
 
   /* --------------------------- reaction roles ----------------------------- */

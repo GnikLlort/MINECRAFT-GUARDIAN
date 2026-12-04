@@ -10,6 +10,7 @@ import {
 } from "@guardian/database";
 import { CommunityConfigSchema, EconomyService, EngagementService, levelForXp, xpForLevel } from "@guardian/community";
 import { ExternalServiceError, NotFoundError, ValidationError, createLogger } from "@guardian/shared";
+import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
 import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
 
@@ -54,6 +55,7 @@ beforeEach(async () => {
     settings,
     logger,
     guildId: GUILD,
+    dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
     now: () => current,
     onReward: async ({ discordId, amount, idempotencyKey, reason }) => {
       await economy.credit({ discordId, amount, type: "reward", idempotencyKey, createdBy: "system:levels", reason });
@@ -133,6 +135,7 @@ describe("message XP", () => {
       settings,
       logger,
       guildId: GUILD,
+      dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
       now: () => current,
       onReward: async () => {
         throw new ExternalServiceError("ledger down");
@@ -270,7 +273,16 @@ describe("reaction roles", () => {
 describe("reward wiring", () => {
   it("never calls the reward hook for ordinary messages", async () => {
     const onReward = vi.fn(async () => undefined);
-    const service = new EngagementService({ db, discord, settings, logger, guildId: GUILD, now: () => current, onReward });
+    const service = new EngagementService({
+      db,
+      discord,
+      settings,
+      logger,
+      guildId: GUILD,
+      dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
+      now: () => current,
+      onReward,
+    });
     await service.handleMessage(ALICE, false);
     expect(onReward).not.toHaveBeenCalled();
   });

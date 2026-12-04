@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { auditLogs, lockdownSnapshots, type Database } from "@guardian/database";
 import { LockdownConfigSchema, LockdownRestoreError, LockdownService, assertLockdownAllowed } from "@guardian/security";
 import { ForbiddenError, createLogger } from "@guardian/shared";
+import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
 import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
 
@@ -64,7 +65,7 @@ function setupChannels(): void {
     overwrites: [{ id: GUILD, type: "role", allow: ["Connect"], deny: [] }],
   });
   discord.addChannel({ id: STAFF_CHAT, name: "staff-chat", type: 0 });
-  service = new LockdownService(db, discord, logger);
+  service = new LockdownService(db, discord, logger, new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }));
 }
 
 const config = LockdownConfigSchema.parse({

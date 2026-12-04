@@ -108,6 +108,9 @@ export const tickets = pgTable(
     closedBy: text("closed_by"),
     closedAt: timestamp("closed_at", { withTimezone: true }),
     closeReason: text("close_reason"),
+    escalatedAt: timestamp("escalated_at", { withTimezone: true }),
+    escalatedBy: text("escalated_by"),
+    escalationReason: text("escalation_reason"),
     reopenedAt: timestamp("reopened_at", { withTimezone: true }),
     transcript: text("transcript"),
     transcriptGeneratedAt: timestamp("transcript_generated_at", { withTimezone: true }),
@@ -221,6 +224,8 @@ export const giveaways = pgTable(
     endsAt: timestamp("ends_at", { withTimezone: true }).notNull(),
     createdBy: text("created_by").notNull(),
     endedAt: timestamp("ended_at", { withTimezone: true }),
+    /** Set once the "ending soon" reminder has been queued. */
+    endingReminderAt: timestamp("ending_reminder_at", { withTimezone: true }),
     winners: jsonb("winners").$type<string[]>().notNull().default([]),
     requirements: jsonb("requirements").$type<GiveawayRequirements>().notNull().default({}),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

@@ -52,9 +52,21 @@ export const minecraftServers = pgTable(
     timeoutMs: integer("timeout_ms").notNull().default(5000),
     failuresBeforeOffline: integer("failures_before_offline").notNull().default(2),
     successesBeforeOnline: integer("successes_before_online").notNull().default(1),
+    /**
+     * Legacy single destination. Kept for existing rows; new code reads the
+     * per-event columns below and only falls back to this one.
+     */
     notificationChannelId: text("notification_channel_id"),
     notifyOnOffline: boolean("notify_on_offline").notNull().default(true),
     notifyOnRecovery: boolean("notify_on_recovery").notNull().default(true),
+    /** Per-event destinations; null means "use the guild-wide default". */
+    offlineChannelId: text("offline_channel_id"),
+    recoveryChannelId: text("recovery_channel_id"),
+    errorChannelId: text("error_channel_id"),
+    maintenanceChannelId: text("maintenance_channel_id"),
+    notifyOnError: boolean("notify_on_error").notNull().default(true),
+    notifyOnMaintenance: boolean("notify_on_maintenance").notNull().default(true),
+    notifyOnStatusUpdate: boolean("notify_on_status_update").notNull().default(false),
     status: serverStatusEnum("status").notNull().default("unknown"),
     consecutiveFailures: integer("consecutive_failures").notNull().default(0),
     consecutiveSuccesses: integer("consecutive_successes").notNull().default(0),
@@ -159,6 +171,9 @@ export const maintenanceWindows = pgTable(
     startsAt: timestamp("starts_at", { withTimezone: true }).notNull(),
     endsAt: timestamp("ends_at", { withTimezone: true }).notNull(),
     suppressNotifications: boolean("suppress_notifications").notNull().default(true),
+    /** Set once the "maintenance started" / "maintenance ended" notice was queued. */
+    startedNotifiedAt: timestamp("started_notified_at", { withTimezone: true }),
+    endedNotifiedAt: timestamp("ended_notified_at", { withTimezone: true }),
     createdBy: text("created_by").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },

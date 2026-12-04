@@ -190,12 +190,12 @@ describe("backup CLI", () => {
     const created = await backup(["create"]);
     expect(created.exitCode).toBe(0);
     expect(created.lines.join("\n")).toContain("Backup written:");
-    expect(created.lines.join("\n")).toContain("Tables    : 55");
+    expect(created.lines.join("\n")).toContain("Tables    : 58");
     expect(created.lines.join("\n")).toContain("Rows      : 2");
 
     const listed = await backup(["list"]);
     expect(listed.exitCode).toBe(0);
-    expect(listed.lines.join("\n")).toMatch(/guardian-\d{8}T\d{6}Z\.mgbak .* 55 tables/);
+    expect(listed.lines.join("\n")).toMatch(/guardian-\d{8}T\d{6}Z\.mgbak .* 58 tables/);
 
     const verified = await backup(["verify"]);
     expect(verified.exitCode).toBe(0);
@@ -219,7 +219,7 @@ describe("backup CLI", () => {
 
     const restored = await backup(["restore", fileName, "--confirm"]);
     expect(restored.exitCode).toBe(0);
-    expect(restored.lines.join("\n")).toContain("Restored 2 rows into 55 tables");
+    expect(restored.lines.join("\n")).toContain("Restored 2 rows into 58 tables");
     expect((await db.select().from(dashboardSessions)).length).toBe(1);
     const audit = await db.query.auditLogs.findFirst({ where: (table, { eq: equals }) => equals(table.action, "backup.restored") });
     expect(audit?.actorType).toBe("console");

@@ -25,7 +25,7 @@ import {
   type SettingsRepository,
   type WarningRow,
 } from "@guardian/database";
-import { EMBED_COLORS, buildEmbed, type NotificationService } from "@guardian/notifications";
+import { EMBED_COLORS, buildEmbed, type NotificationDispatcher } from "@guardian/notifications";
 import { AuthorizationService, isOwner } from "@guardian/permissions";
 import {
   ConflictError,
@@ -45,7 +45,8 @@ export interface ModerationServiceOptions {
   db: Database;
   discord: DiscordGateway;
   settings: SettingsRepository;
-  notifications: NotificationService;
+  /** Resolves the destination of every moderation notification. */
+  dispatcher: NotificationDispatcher;
   authz: AuthorizationService;
   logger: Logger;
   ownerDiscordId: string;
@@ -85,6 +86,27 @@ const MIN_REASON_LENGTH = 3;
 const MAX_REASON_LENGTH = 500;
 const MAX_TIMEOUT_SECONDS = 28 * 24 * 3_600;
 const SEVERITY_POINTS: Record<WarningRow["severity"], number> = { minor: 1, moderate: 2, severe: 3 };
+
+/** The notification category a case belongs to. */
+export function categoryForCase(moderationCase: Pick<ModerationCaseRow, "action" | "source">): string {
+  if (moderationCase.source === "automod") return "moderation.automod";
+  switch (moderationCase.action) {
+    case "ban":
+    case "unban":
+      return "moderation.ban";
+    case "kick":
+      return "moderation.kick";
+    case "timeout":
+    case "untimeout":
+      return "moderation.timeout";
+    case "warn":
+      return "moderation.warning";
+    case "purge":
+      return "moderation.message_delete";
+    default:
+      return "moderation.case_update";
+  }
+}
 
 function cleanReason(reason: string): string {
   const cleaned = sanitizePlainText(reason, MAX_REASON_LENGTH);
@@ -152,14 +174,17 @@ export class ModerationService {
     }
   }
 
-  private async logToModChannel(moderationCase: ModerationCaseRow, extra?: string): Promise<void> {
+  private async logToModChannel(moderationCase: ModerationCaseRow, extra?: string, category?: string, dedupeKey?: string): Promise<void> {
     const config = await this.getConfig();
-    if (!config.modLogChannelId) return;
-    await this.options.notifications
-      .send({
+    await this.options.dispatcher
+      .dispatch({
+        category: category ?? categoryForCase(moderationCase),
         kind: "moderation.case",
-        dedupeKey: `case:${moderationCase.id}`,
-        channelId: config.modLogChannelId,
+        // A second log entry about the same case (an appeal decision) needs
+        // its own key, or it would be treated as a duplicate of the first.
+        dedupeKey: dedupeKey ?? `case:${moderationCase.id}`,
+        subject: `Case #${moderationCase.caseNumber}`,
+        fallbackChannelId: config.modLogChannelId,
         payload: {
           embeds: [
             buildEmbed({
@@ -666,6 +691,26 @@ export class ModerationService {
       });
       return appeal.id;
     });
+    const config = await this.getConfig();
+    await this.options.dispatcher
+      .dispatch({
+        category: "moderation.appeal",
+        kind: "moderation.appeal",
+        dedupeKey: `appeal:${appealId}`,
+        subject: `Case #${moderationCase.caseNumber}`,
+        fallbackChannelId: config.appealChannelId ?? config.modLogChannelId,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: `Appeal submitted for case #${moderationCase.caseNumber}`,
+              description: reason,
+              color: EMBED_COLORS.info,
+              fields: [{ name: "Member", value: `<@${moderationCase.targetDiscordId}>`, inline: true }],
+            }),
+          ],
+        },
+      })
+      .catch((error: unknown) => this.options.logger.error({ err: error, appealId }, "appeal notification failed"));
     return { appealId };
   }
 
@@ -732,7 +777,12 @@ export class ModerationService {
         ],
       });
     }
-    await this.logToModChannel(updated, `Appeal ${input.decision} by <@${input.reviewerId}>`);
+    await this.logToModChannel(
+      updated,
+      `Appeal ${input.decision} by <@${input.reviewerId}>`,
+      "moderation.appeal_decision",
+      `appeal-decision:${appeal.id}`,
+    );
     return updated;
   }
 

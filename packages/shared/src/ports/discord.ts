@@ -138,6 +138,15 @@ export interface CreateChannelInput {
   reason?: string;
 }
 
+export interface UpdateChannelInput {
+  name?: string;
+  /** `null` clears the topic. */
+  topic?: string | null;
+  /** `null` moves the channel out of its category. */
+  parentId?: string | null;
+  position?: number;
+}
+
 export interface CreateRoleInput {
   name: string;
   color?: number;
@@ -197,6 +206,8 @@ export interface DiscordGateway {
   getChannels(): Promise<DiscordChannel[]>;
   getChannel(channelId: string): Promise<DiscordChannel | null>;
   createChannel(input: CreateChannelInput): Promise<DiscordChannel>;
+  /** Changes the name, topic, category or position of a channel. */
+  updateChannel(channelId: string, input: UpdateChannelInput, reason: string): Promise<DiscordChannel>;
   deleteChannel(channelId: string, reason: string): Promise<void>;
   sendChannelMessage(channelId: string, payload: DiscordMessagePayload): Promise<string>;
   editChannelMessage(channelId: string, messageId: string, payload: DiscordMessagePayload): Promise<void>;

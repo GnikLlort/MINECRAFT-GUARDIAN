@@ -14,6 +14,7 @@ import type {
   FetchAuditLogsOptions,
   FetchMessagesOptions,
   OverwritePermissions,
+  UpdateChannelInput,
 } from "@guardian/shared";
 import { NotFoundError } from "@guardian/shared";
 
@@ -124,7 +125,8 @@ export class FakeDiscordGateway implements DiscordGateway {
   async createRole(input: CreateRoleInput): Promise<DiscordRole> {
     this.record("createRole", input);
     const role: DiscordRole = {
-      id: `role-${this.roles.size + 1}`,
+      // Snowflake-shaped, because the database checks the format.
+      id: String(930000000000000000n + BigInt(this.roles.size + 1)),
       name: input.name,
       position: this.roles.size,
       managed: false,
@@ -194,7 +196,8 @@ export class FakeDiscordGateway implements DiscordGateway {
   async getChannel(channelId: string): Promise<DiscordChannel | null> {
     this.record("getChannel", channelId);
     const channel = this.channels.get(channelId);
-    if (!channel) return null;
+    // A channel of another guild is invisible, like in the REST gateway.
+    if (!channel || channel.guildId !== this.guild.id) return null;
     const { overwrites: _overwrites, ...rest } = channel;
     return rest;
   }
@@ -202,7 +205,8 @@ export class FakeDiscordGateway implements DiscordGateway {
   async createChannel(input: CreateChannelInput): Promise<DiscordChannel> {
     this.record("createChannel", input);
     const channel = this.addChannel({
-      id: `channel-${this.channels.size + 1}`,
+      // Snowflake-shaped, because the database checks the format.
+      id: String(940000000000000000n + BigInt(this.channels.size + 1)),
       name: input.name,
       type: input.type,
       parentId: input.parentId ?? null,
@@ -214,6 +218,17 @@ export class FakeDiscordGateway implements DiscordGateway {
         deny: [...(overwrite.deny ?? [])],
       })),
     });
+    const { overwrites: _overwrites, ...rest } = channel;
+    return rest;
+  }
+
+  async updateChannel(channelId: string, input: UpdateChannelInput, reason: string): Promise<DiscordChannel> {
+    this.record("updateChannel", channelId, input, reason);
+    const channel = this.requireChannel(channelId);
+    if (input.name !== undefined) channel.name = input.name;
+    if (input.topic !== undefined) channel.topic = input.topic;
+    if (input.parentId !== undefined) channel.parentId = input.parentId;
+    if (input.position !== undefined) channel.position = input.position;
     const { overwrites: _overwrites, ...rest } = channel;
     return rest;
   }

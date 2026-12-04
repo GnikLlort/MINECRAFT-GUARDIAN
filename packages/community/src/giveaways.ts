@@ -6,11 +6,14 @@ import {
   listDueGiveaways,
   listGiveawayEntries,
   listGiveaways,
+  listGiveawaysEndingSoon,
+  markGiveawayReminderSent,
   updateGiveaway,
   type Database,
   type GiveawayRow,
   type SettingsRepository,
 } from "@guardian/database";
+import { EMBED_COLORS, buildEmbed, type NotificationDispatcher } from "@guardian/notifications";
 import { ConflictError, NotFoundError, ValidationError, sanitizePlainText, type DiscordGateway, type Logger } from "@guardian/shared";
 import { COMMUNITY_SETTINGS_KEY, CommunityConfigSchema, type CommunityConfig } from "./config.js";
 
@@ -20,6 +23,8 @@ export interface GiveawayServiceOptions {
   settings: SettingsRepository;
   logger: Logger;
   guildId: string;
+  /** Resolves the destination of every giveaway notification. */
+  dispatcher: NotificationDispatcher;
   now?: () => Date;
 }
 
@@ -87,8 +92,14 @@ export class GiveawayService {
       endsAt,
       createdBy: input.createdBy,
     });
-    await this.options.discord.sendChannelMessage(input.channelId, {
-      content: `🎉 **${title}**\nPrize: ${prize}\nEnds <t:${Math.floor(endsAt.getTime() / 1000)}:R>`,
+    await this.options.dispatcher.dispatch({
+      category: "community.giveaway",
+      dedupeKey: `giveaway:${giveaway.id}`,
+      subject: title,
+      fallbackChannelId: input.channelId,
+      payload: {
+        content: `🎉 **${title}**\nPrize: ${prize}\nEnds <t:${Math.floor(endsAt.getTime() / 1000)}:R>`,
+      },
     });
     return giveaway;
   }
@@ -124,8 +135,14 @@ export class GiveawayService {
       winners.length > 0
         ? `🎉 **${giveaway.title}** ended. Winners: ${winners.map((id) => `<@${id}>`).join(", ")}`
         : `🎉 **${giveaway.title}** ended with no entries.`;
-    await this.options.discord
-      .sendChannelMessage(giveaway.channelId, { content, allowedMentions: { users: winners } })
+    await this.options.dispatcher
+      .dispatch({
+        category: "community.giveaway_winner",
+        dedupeKey: `giveaway-winners:${giveaway.id}`,
+        subject: giveaway.title,
+        fallbackChannelId: giveaway.channelId,
+        payload: { content, allowedMentions: { users: winners } },
+      })
       .catch((error: unknown) => this.options.logger.warn({ err: error }, "giveaway result message failed"));
     this.options.logger.info({ giveawayId, actorId, entries: entries.length, winners: winners.length }, "giveaway ended");
     return { giveaway: updated ?? giveaway, winners };
@@ -138,6 +155,38 @@ export class GiveawayService {
     const updated = await updateGiveaway(this.options.db, giveawayId, { status: "cancelled", endedAt: this.now() });
     this.options.logger.info({ giveawayId, actorId }, "giveaway cancelled");
     return updated ?? giveaway;
+  }
+
+  /**
+   * Worker entry point: reminds members about giveaways that end within the
+   * next `withinMinutes`. Each giveaway is reminded once.
+   */
+  async sendEndingReminders(now = this.now(), withinMinutes = 60): Promise<number> {
+    const due = await listGiveawaysEndingSoon(this.options.db, now, new Date(now.getTime() + withinMinutes * 60_000));
+    let sent = 0;
+    for (const giveaway of due) {
+      const outcome = await this.options.dispatcher.dispatch({
+        category: "community.giveaway_ending",
+        dedupeKey: `giveaway-ending:${giveaway.id}`,
+        subject: giveaway.title,
+        fallbackChannelId: giveaway.channelId,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: "Giveaway ending soon",
+              description: `**${giveaway.title}**\nPrize: ${giveaway.prize}`,
+              color: EMBED_COLORS.warning,
+              fields: [{ name: "Ends", value: `<t:${Math.floor(giveaway.endsAt.getTime() / 1000)}:R>` }],
+            }),
+          ],
+        },
+      });
+      if (outcome.status === "sent" || outcome.status === "queued" || outcome.status === "deduplicated") {
+        await markGiveawayReminderSent(this.options.db, giveaway.id, now);
+        sent += 1;
+      }
+    }
+    return sent;
   }
 
   /** Worker entry point: ends every giveaway whose deadline has passed. */

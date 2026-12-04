@@ -3,7 +3,7 @@ import { loadDotEnv, loadWorkerConfig } from "@guardian/config";
 import { SettingsRepository, createDatabase } from "@guardian/database";
 import { DiscordRestGateway } from "@guardian/discord";
 import { MinecraftMonitor } from "@guardian/minecraft";
-import { NotificationService } from "@guardian/notifications";
+import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { VerificationService } from "@guardian/security";
 import { createHealthServer, createLogger } from "@guardian/shared";
 import { createWorker } from "./worker.js";
@@ -21,9 +21,10 @@ async function main(): Promise<void> {
   const discord = new DiscordRestGateway({ token: config.discordToken, guildId: config.discordGuildId, logger });
   const settings = new SettingsRepository(database.db);
   const notifications = new NotificationService(database.db, discord, logger);
+  const dispatcher = new NotificationRouter({ db: database.db, notifications, logger });
   const monitor = new MinecraftMonitor({
     db: database.db,
-    notifications,
+    dispatcher,
     logger,
     concurrency: config.monitorConcurrency,
   });
@@ -31,7 +32,7 @@ async function main(): Promise<void> {
     db: database.db,
     discord,
     settings,
-    notifications,
+    dispatcher,
     logger,
     ownerDiscordId: config.ownerDiscordId,
     publicBaseUrl: config.appUrl,
@@ -40,8 +41,8 @@ async function main(): Promise<void> {
     turnstileSecretKey: "",
     expectedHostname: config.appHostname,
   });
-  const engagement = new EngagementService({ db: database.db, discord, settings, logger, guildId: config.discordGuildId });
-  const giveaways = new GiveawayService({ db: database.db, discord, settings, logger, guildId: config.discordGuildId });
+  const engagement = new EngagementService({ db: database.db, discord, settings, logger, guildId: config.discordGuildId, dispatcher });
+  const giveaways = new GiveawayService({ db: database.db, discord, settings, logger, guildId: config.discordGuildId, dispatcher });
 
   let stopping = false;
   const worker = createWorker({
@@ -52,6 +53,7 @@ async function main(): Promise<void> {
     guildId: config.discordGuildId,
     monitor,
     notifications,
+    dispatcher,
     verification,
     giveaways,
     engagement,

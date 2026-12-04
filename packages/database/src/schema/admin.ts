@@ -127,17 +127,34 @@ export const notificationDeliveries = pgTable(
     id: uuid("id").defaultRandom().primaryKey(),
     dedupeKey: text("dedupe_key").notNull().unique(),
     kind: text("kind").notNull(),
-    channelId: text("channel_id").notNull(),
+    /** Catalog category the notification was routed for; null on legacy rows. */
+    category: text("category"),
+    /** What the notification is about, for example a server or case number. */
+    subject: text("subject"),
+    /** Null only on rows that were skipped because there was no destination. */
+    channelId: text("channel_id"),
     /** Message payload, kept so a failed delivery can be retried. */
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
     status: deliveryStatusEnum("status").notNull().default("pending"),
     messageId: text("message_id"),
     errorMessage: text("error_message"),
     attempts: integer("attempts").notNull().default(0),
+    /** Attempt budget for this row; set from the configured retry limit. */
+    maxAttempts: integer("max_attempts").notNull().default(5),
+    /** Earliest time the next automatic retry may run (exponential backoff). */
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
+    lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
+    /** Lease held while a process is delivering the row, so two never do. */
+    lockedUntil: timestamp("locked_until", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     sentAt: timestamp("sent_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index("notification_deliveries_status_idx").on(table.status, table.createdAt)],
+  (table) => [
+    index("notification_deliveries_status_idx").on(table.status, table.createdAt),
+    index("notification_deliveries_due_idx").on(table.status, table.nextAttemptAt),
+    index("notification_deliveries_category_idx").on(table.category, table.createdAt),
+  ],
 );
 
 /**

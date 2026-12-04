@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { SettingsRepository, giveawayEntries, type Database } from "@guardian/database";
 import { GiveawayService, drawWinners } from "@guardian/community";
 import { ConflictError, NotFoundError, ValidationError, createLogger } from "@guardian/shared";
+import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
 import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
 
@@ -34,7 +35,15 @@ beforeEach(async () => {
   discord = new FakeDiscordGateway({ id: GUILD, name: "Test Guild", ownerId: OWNER, memberCount: 5, iconUrl: null });
   discord.addChannel({ id: GENERAL, name: "general", type: 0 });
   current = new Date("2026-03-01T10:00:00.000Z");
-  service = new GiveawayService({ db, discord, settings: new SettingsRepository(db, 0), logger, guildId: GUILD, now: () => current });
+  service = new GiveawayService({
+    db,
+    discord,
+    settings: new SettingsRepository(db, 0),
+    logger,
+    guildId: GUILD,
+    dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
+    now: () => current,
+  });
 });
 
 describe("drawWinners", () => {

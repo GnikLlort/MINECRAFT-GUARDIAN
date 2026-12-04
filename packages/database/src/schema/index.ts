@@ -4,3 +4,4 @@ export * from "./moderation.js";
 export * from "./minecraft.js";
 export * from "./community.js";
 export * from "./admin.js";
+export * from "./notifications.js";

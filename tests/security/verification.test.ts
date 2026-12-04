@@ -12,7 +12,7 @@ import {
   verificationSessions,
   type Database,
 } from "@guardian/database";
-import { NotificationService } from "@guardian/notifications";
+import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { bootstrapOwner } from "@guardian/permissions";
 import { SecurityConfigService, VerificationService, type SubmitResult } from "@guardian/security";
 import { ForbiddenError, createLogger } from "@guardian/shared";
@@ -131,7 +131,7 @@ beforeAll(async () => {
     db,
     discord,
     settings,
-    notifications: new NotificationService(db, discord, logger),
+    dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
     logger,
     ownerDiscordId: OWNER,
     publicBaseUrl: "https://guardian.example.com",

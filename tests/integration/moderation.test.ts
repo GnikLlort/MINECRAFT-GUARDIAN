@@ -11,7 +11,7 @@ import {
   type Database,
 } from "@guardian/database";
 import { AutomodService, ModerationService } from "@guardian/moderation";
-import { NotificationService } from "@guardian/notifications";
+import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { AuthorizationService, bootstrapOwner } from "@guardian/permissions";
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError, createLogger } from "@guardian/shared";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
@@ -62,7 +62,7 @@ beforeEach(async () => {
     db,
     discord,
     settings,
-    notifications: new NotificationService(db, discord, logger),
+    dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
     authz,
     logger,
     ownerDiscordId: OWNER,

@@ -7,6 +7,7 @@ import {
   type LockdownSnapshotRow,
   type ManagedOverwrite,
 } from "@guardian/database";
+import { EMBED_COLORS, buildEmbed, type NotificationDispatcher } from "@guardian/notifications";
 import { isOwner } from "@guardian/permissions";
 import { DISCORD_CHANNEL_TYPE, ForbiddenError, type DiscordGateway, type Logger } from "@guardian/shared";
 import type { LockdownConfig } from "./config.js";
@@ -131,6 +132,8 @@ export class LockdownService {
     private readonly db: Database,
     private readonly discord: DiscordGateway,
     private readonly logger: Logger,
+    /** Resolves the destination of the lockdown notifications. */
+    private readonly dispatcher: NotificationDispatcher,
   ) {}
 
   async getActive(guildId: string): Promise<LockdownSnapshotRow | null> {
@@ -232,6 +235,32 @@ export class LockdownService {
       metadata: { reason: input.reason, applied, failed, channels: managed.length },
     });
 
+    await this.dispatcher
+      .dispatch({
+        category: "security.lockdown",
+        kind: "security.lockdown",
+        dedupeKey: `lockdown:${snapshot.id}`,
+        subject: "Lockdown activated",
+        // The lockdown alert channel is the legacy destination; the dashboard
+        // route for the category takes precedence over it.
+        fallbackChannelId: input.config.alertChannelId ?? null,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: "Lockdown activated",
+              description: input.reason,
+              color: EMBED_COLORS.critical,
+              fields: [
+                { name: "Channels", value: String(managed.length), inline: true },
+                { name: "Triggered by", value: input.actorId.startsWith("system:") ? input.actorId : `<@${input.actorId}>`, inline: true },
+                { name: "Result", value: failed > 0 ? `${applied} applied, ${failed} failed` : `${applied} applied`, inline: true },
+              ],
+            }),
+          ],
+        },
+      })
+      .catch((error: unknown) => this.logger.error({ err: error, snapshotId: snapshot.id }, "lockdown notification failed"));
+
     return { applied, failed, alreadyActive: false, snapshot: row };
   }
 
@@ -296,6 +325,28 @@ export class LockdownService {
     });
 
     if (failed > 0) throw new LockdownRestoreError(failed, row);
+    await this.dispatcher
+      .dispatch({
+        category: "security.lockdown_restored",
+        kind: "security.lockdown_restored",
+        dedupeKey: `lockdown-restored:${snapshot.id}`,
+        subject: "Lockdown released",
+        fallbackChannelId: null,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: "Lockdown released",
+              description: input.reason,
+              color: EMBED_COLORS.success,
+              fields: [
+                { name: "Restored", value: String(restored), inline: true },
+                { name: "Released by", value: input.actorId.startsWith("system:") ? input.actorId : `<@${input.actorId}>`, inline: true },
+              ],
+            }),
+          ],
+        },
+      })
+      .catch((error: unknown) => this.logger.error({ err: error, snapshotId: snapshot.id }, "lockdown notification failed"));
     return { restored, failed, released: true, snapshot: row };
   }
 }

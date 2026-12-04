@@ -170,7 +170,7 @@ describe("createBackup", () => {
     expect(result.file).toBe(join(directory, result.fileName));
     expect(result.sizeBytes).toBeGreaterThan(0);
     expect(result.manifest.createdAt).toBe("2026-12-03T21:45:00.000Z");
-    expect(result.manifest.tables).toHaveLength(55);
+    expect(result.manifest.tables).toHaveLength(58);
     expect(result.totalRows).toBeGreaterThanOrEqual(SEEDED_TABLES.length);
 
     const report = await verifyBackupFile(result.file, KEY);

@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, gte, inArray, isNull, lte, sql, type SQL } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, inArray, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Database, DbExecutor } from "../client.js";
 import {
   maintenanceWindows,
@@ -36,6 +36,13 @@ export interface CreateServerInput {
   notificationChannelId?: string | null;
   notifyOnOffline?: boolean;
   notifyOnRecovery?: boolean;
+  offlineChannelId?: string | null;
+  recoveryChannelId?: string | null;
+  errorChannelId?: string | null;
+  maintenanceChannelId?: string | null;
+  notifyOnError?: boolean;
+  notifyOnMaintenance?: boolean;
+  notifyOnStatusUpdate?: boolean;
   createdBy: string;
 }
 
@@ -56,6 +63,13 @@ export async function createServer(db: DbExecutor, input: CreateServerInput): Pr
       notificationChannelId: input.notificationChannelId ?? null,
       notifyOnOffline: input.notifyOnOffline ?? true,
       notifyOnRecovery: input.notifyOnRecovery ?? true,
+      offlineChannelId: input.offlineChannelId ?? null,
+      recoveryChannelId: input.recoveryChannelId ?? null,
+      errorChannelId: input.errorChannelId ?? null,
+      maintenanceChannelId: input.maintenanceChannelId ?? null,
+      notifyOnError: input.notifyOnError ?? true,
+      notifyOnMaintenance: input.notifyOnMaintenance ?? true,
+      notifyOnStatusUpdate: input.notifyOnStatusUpdate ?? false,
       createdBy: input.createdBy,
     })
     .returning();
@@ -124,6 +138,15 @@ export async function softDeleteServer(db: DbExecutor, id: string): Promise<bool
     .where(and(eq(minecraftServers.id, id), isNull(minecraftServers.deletedAt)))
     .returning({ id: minecraftServers.id });
   return rows.length > 0;
+}
+
+/**
+ * Takes a row lock on one server so that two checks of the same server can
+ * never update its status, counters and incident at the same time. Must be
+ * called inside a transaction.
+ */
+export async function lockServer(db: DbExecutor, id: string): Promise<void> {
+  await db.execute(sql`SELECT id FROM ${minecraftServers} WHERE ${minecraftServers.id} = ${id} FOR UPDATE`);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -259,6 +282,7 @@ export async function createIncident(
     lastKnownPlayers?: number | null;
     failureReason?: string | null;
     maintenanceSuppressed?: boolean;
+    offlineNotificationKey?: string | null;
   },
 ): Promise<ServerIncidentRow> {
   const rows = await db
@@ -271,6 +295,7 @@ export async function createIncident(
       lastKnownPlayers: input.lastKnownPlayers ?? null,
       failureReason: input.failureReason ?? null,
       maintenanceSuppressed: input.maintenanceSuppressed ?? false,
+      offlineNotificationKey: input.offlineNotificationKey ?? null,
     })
     .returning();
   const row = rows[0];
@@ -293,11 +318,13 @@ export async function updateIncident(
 
 export async function listIncidents(
   db: Database,
-  filters: { serverId?: string; status?: ServerIncidentRow["status"]; page: number; pageSize: number },
+  filters: { serverId?: string; status?: ServerIncidentRow["status"]; from?: Date; to?: Date; page: number; pageSize: number },
 ): Promise<{ items: ServerIncidentRow[]; total: number }> {
   const conditions: SQL[] = [];
   if (filters.serverId) conditions.push(eq(serverIncidents.serverId, filters.serverId));
   if (filters.status) conditions.push(eq(serverIncidents.status, filters.status));
+  if (filters.from) conditions.push(gte(serverIncidents.startedAt, filters.from));
+  if (filters.to) conditions.push(lte(serverIncidents.startedAt, filters.to));
   const where = conditions.length > 0 ? and(...conditions) : undefined;
   const [rows, totalRow] = await Promise.all([
     db
@@ -367,6 +394,49 @@ export async function listMaintenanceWindows(
     db.select({ value: count() }).from(maintenanceWindows).where(where),
   ]);
   return { items: rows, total: totalRow[0]?.value ?? 0 };
+}
+
+/**
+ * Windows whose "started" or "ended" notice has not been queued yet. Only
+ * windows of enabled, non-deleted servers are returned.
+ */
+export async function listMaintenanceWindowsDue(db: Database, now = new Date()): Promise<MaintenanceWindowRow[]> {
+  return db
+    .select({ window: maintenanceWindows })
+    .from(maintenanceWindows)
+    .innerJoin(minecraftServers, eq(maintenanceServersId(), minecraftServers.id))
+    .where(
+      and(
+        eq(minecraftServers.enabled, true),
+        isNull(minecraftServers.deletedAt),
+        or(
+          and(lte(maintenanceWindows.startsAt, now), isNull(maintenanceWindows.startedNotifiedAt)),
+          and(lte(maintenanceWindows.endsAt, now), isNull(maintenanceWindows.endedNotifiedAt)),
+        ),
+      ),
+    )
+    .orderBy(asc(maintenanceWindows.startsAt))
+    .then((rows) => rows.map((row) => row.window));
+}
+
+/** Names the foreign key column once so the join above stays readable. */
+function maintenanceServersId() {
+  return maintenanceWindows.serverId;
+}
+
+export async function markMaintenanceNotified(
+  db: DbExecutor,
+  id: string,
+  field: "started" | "ended",
+  at = new Date(),
+): Promise<boolean> {
+  const patch = field === "started" ? { startedNotifiedAt: at } : { endedNotifiedAt: at };
+  const rows = await db
+    .update(maintenanceWindows)
+    .set(patch)
+    .where(eq(maintenanceWindows.id, id))
+    .returning({ id: maintenanceWindows.id });
+  return rows.length > 0;
 }
 
 export async function deleteMaintenanceWindow(db: DbExecutor, id: string): Promise<boolean> {

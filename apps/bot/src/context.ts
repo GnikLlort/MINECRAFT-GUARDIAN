@@ -6,7 +6,7 @@ import {
 } from "@guardian/database";
 import { MinecraftMonitor } from "@guardian/minecraft";
 import { AutomodService, ModerationService } from "@guardian/moderation";
-import { NotificationService } from "@guardian/notifications";
+import { NotificationRouter, NotificationService, type NotificationDispatcher } from "@guardian/notifications";
 import { AuthorizationService } from "@guardian/permissions";
 import {
   LockdownService,
@@ -42,6 +42,8 @@ export interface BotContext {
   authz: AuthorizationService;
   settings: SettingsRepository;
   notifications: NotificationService;
+  /** Routes every notification to the channel configured for its category. */
+  dispatcher: NotificationDispatcher;
   security: SecurityConfigService;
   verification: VerificationService;
   lockdown: LockdownService;
@@ -86,24 +88,25 @@ export async function createBotContext(options: BotContextOptions): Promise<BotC
   const settings = new SettingsRepository(db);
   const authz = new AuthorizationService(db, ownerDiscordId);
   const notifications = new NotificationService(db, discord, logger);
+  const dispatcher = new NotificationRouter({ db, notifications, logger });
   const security = new SecurityConfigService(settings, db);
   const verification = new VerificationService({
     db,
     discord,
     settings,
-    notifications,
+    dispatcher,
     logger,
     ownerDiscordId,
     publicBaseUrl: options.publicBaseUrl,
     turnstileSecretKey: options.turnstileSecretKey,
     expectedHostname: options.expectedHostname,
   });
-  const lockdown = new LockdownService(db, discord, logger);
+  const lockdown = new LockdownService(db, discord, logger, dispatcher);
   const moderation = new ModerationService({
     db,
     discord,
     settings,
-    notifications,
+    dispatcher,
     authz,
     logger,
     ownerDiscordId,
@@ -119,8 +122,8 @@ export async function createBotContext(options: BotContextOptions): Promise<BotC
     async (discordId) => (await authz.getHighestRank(discordId)) > 0,
     options.botUserId,
   );
-  const monitor = new MinecraftMonitor({ db, notifications, logger, ping: options.ping });
-  const tickets = new TicketService({ db, discord, settings, logger, guildId });
+  const monitor = new MinecraftMonitor({ db, dispatcher, logger, ping: options.ping });
+  const tickets = new TicketService({ db, discord, settings, logger, guildId, dispatcher });
   const economy = new EconomyService({ db, discord, settings, logger, guildId });
   const engagement = new EngagementService({
     db,
@@ -128,6 +131,7 @@ export async function createBotContext(options: BotContextOptions): Promise<BotC
     settings,
     logger,
     guildId,
+    dispatcher,
     // Level-up coins are paid after the XP transaction has committed.
     onReward: async (reward) => {
       await economy.credit({
@@ -140,7 +144,7 @@ export async function createBotContext(options: BotContextOptions): Promise<BotC
       });
     },
   });
-  const giveaways = new GiveawayService({ db, discord, settings, logger, guildId });
+  const giveaways = new GiveawayService({ db, discord, settings, logger, guildId, dispatcher });
 
   const [raid, spam, lockdownConfig] = await Promise.all([
     security.get("raid"),
@@ -160,6 +164,7 @@ export async function createBotContext(options: BotContextOptions): Promise<BotC
     authz,
     settings,
     notifications,
+    dispatcher,
     security,
     verification,
     lockdown,

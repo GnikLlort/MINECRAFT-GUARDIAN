@@ -1,17 +1,7 @@
+import Link from "next/link";
 import { ActionButton } from "@/components/ActionButton";
-import {
-  Badge,
-  Card,
-  Denied,
-  Empty,
-  Mono,
-  PageHeader,
-  Stat,
-  Table,
-  Td,
-  Th,
-  statusTone,
-} from "@/components/ui";
+import { NewServerForm } from "@/components/NewServerForm";
+import { Badge, Card, Denied, Empty, Mono, PageHeader, Stat, Table, Td, Th, statusTone } from "@/components/ui";
 import { formatDate, formatNumber, formatPercent } from "@/lib/format";
 import { can, requirePageSession } from "@/server/page";
 
@@ -26,7 +16,9 @@ export default async function MinecraftPage() {
     services.monitor.listIncidents({ status: "open", page: 1, pageSize: 20 }),
   ]);
   const uptimeById = new Map(metrics.servers.map((server) => [server.id, server]));
-  const manage = can(session, "minecraft.manage");
+  const nameById = new Map(servers.items.map((server) => [server.id, server.name]));
+  const isOwner = session.isOwner;
+  const now = Date.now();
 
   return (
     <>
@@ -62,9 +54,17 @@ export default async function MinecraftPage() {
             >
               {servers.items.map((server) => {
                 const uptime = uptimeById.get(server.id);
+                const stale =
+                  server.lastCheckAt === null ||
+                  now - server.lastCheckAt.getTime() > Math.max(3 * server.pollingIntervalSeconds * 1000, 300_000);
                 return (
                   <tr key={server.id}>
-                    <Td>{server.name}</Td>
+                    <Td>
+                      <Link href={`/minecraft/${server.id}`} className="font-medium text-sky-400 hover:underline">
+                        {server.name}
+                      </Link>
+                      {server.maintenanceMode && <Badge tone="info">maintenance</Badge>}
+                    </Td>
                     <Td>
                       <Mono>
                         {server.address}:{server.port}
@@ -73,6 +73,7 @@ export default async function MinecraftPage() {
                     <Td>
                       <Badge tone={statusTone(server.status)}>{server.status}</Badge>
                       {!server.enabled && <Badge>disabled</Badge>}
+                      {stale && <Badge tone="warning">stale</Badge>}
                     </Td>
                     <Td>
                       {server.lastPlayersOnline === null
@@ -81,9 +82,14 @@ export default async function MinecraftPage() {
                     </Td>
                     <Td>{server.lastLatencyMs === null ? "—" : `${server.lastLatencyMs} ms`}</Td>
                     <Td>{formatPercent(uptime?.uptimePercent ?? null)}</Td>
-                    <Td>{formatDate(server.lastCheckAt)}</Td>
                     <Td>
-                      {manage && (
+                      {formatDate(server.lastCheckAt)}
+                      {server.lastErrorMessage !== null && (
+                        <p className="max-w-xs text-xs text-red-400">{server.lastErrorMessage}</p>
+                      )}
+                    </Td>
+                    <Td>
+                      {isOwner && (
                         <ActionButton label="Check now" url={`/api/minecraft/servers/${server.id}/check`} />
                       )}
                     </Td>
@@ -95,6 +101,16 @@ export default async function MinecraftPage() {
         </Card>
       </div>
 
+      {isOwner ? (
+        <div className="mt-4">
+          <Card title="Add a server">
+            <NewServerForm />
+          </Card>
+        </div>
+      ) : (
+        <p className="mt-4 text-sm text-slate-500">Only the server owner can add, change or check servers.</p>
+      )}
+
       <div className="mt-4">
         <Card title="Open incidents">
           {incidents.items.length === 0 ? (
@@ -105,6 +121,7 @@ export default async function MinecraftPage() {
                 <>
                   <Th>Server</Th>
                   <Th>Started</Th>
+                  <Th>Detected</Th>
                   <Th>Reason</Th>
                   <Th>Suppressed</Th>
                 </>
@@ -112,10 +129,9 @@ export default async function MinecraftPage() {
             >
               {incidents.items.map((incident) => (
                 <tr key={incident.id}>
-                  <Td>
-                    <Mono>{incident.serverId.slice(0, 8)}…</Mono>
-                  </Td>
+                  <Td>{nameById.get(incident.serverId) ?? <Mono>{incident.serverId.slice(0, 8)}…</Mono>}</Td>
                   <Td>{formatDate(incident.startedAt)}</Td>
+                  <Td>{formatDate(incident.detectedAt)}</Td>
                   <Td>{incident.failureReason ?? "—"}</Td>
                   <Td>{incident.maintenanceSuppressed ? <Badge tone="info">maintenance</Badge> : "—"}</Td>
                 </tr>

@@ -105,6 +105,8 @@ export interface GuardOptions {
   mutation?: boolean;
   /** Extra permissions; the caller needs at least one. */
   anyOf?: Permission[];
+  /** Only the configured owner may call the handler, whatever permissions they hold. */
+  ownerOnly?: boolean;
 }
 
 /**
@@ -125,6 +127,12 @@ export async function guard(
   if (!session.isOwner && !session.permissions.includes("dashboard.view")) {
     return json(
       { error: { code: "FORBIDDEN", message: "Dashboard access requires a staff role" } },
+      { status: 403 },
+    );
+  }
+  if (options.ownerOnly && !session.isOwner) {
+    return json(
+      { error: { code: "FORBIDDEN", message: "Only the server owner can perform this action" } },
       { status: 403 },
     );
   }

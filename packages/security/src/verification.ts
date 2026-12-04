@@ -26,7 +26,7 @@ import {
   type SettingsRepository,
   type VerificationSessionRow,
 } from "@guardian/database";
-import { EMBED_COLORS, buildEmbed, type NotificationService } from "@guardian/notifications";
+import { EMBED_COLORS, buildEmbed, type NotificationDispatcher } from "@guardian/notifications";
 import { assertNotOwner } from "@guardian/permissions";
 import {
   HOUR_MS,
@@ -91,7 +91,8 @@ export interface VerificationServiceOptions {
   db: Database;
   discord: DiscordGateway;
   settings: SettingsRepository;
-  notifications: NotificationService;
+  /** Resolves the destination of every security notification. */
+  dispatcher: NotificationDispatcher;
   logger: Logger;
   ownerDiscordId: string;
   /** Public origin of the dashboard, for example `https://guardian.example.com`. */
@@ -103,6 +104,16 @@ export interface VerificationServiceOptions {
   /** Injected in tests. */
   now?: () => Date;
 }
+
+/** Maps every staff alert kind to its notification category. */
+const SECURITY_ALERT_CATEGORIES: Record<string, string> = {
+  "security.quarantine": "security.suspicious_account",
+  "verification.review": "security.suspicious_account",
+  "verification.additional_checks": "security.suspicious_account",
+  "verification.captcha_failed": "security.captcha",
+  "verification.bot_joined": "security.bot_detection",
+  "verification.link": "security.verification_link",
+};
 
 const MAX_SESSIONS_PER_HOUR = 3;
 const SIGNAL_WINDOW_MS = 24 * HOUR_MS;
@@ -181,15 +192,26 @@ export class VerificationService {
     };
   }
 
+  /**
+   * Sends a staff alert through the notification router. `fallbackChannelId`
+   * is the legacy setting; a route configured in the dashboard takes
+   * precedence over it.
+   */
   private async alertStaff(
     kind: string,
     dedupeKey: string,
-    channelId: string | null,
+    fallbackChannelId: string | null,
     payload: DiscordMessagePayload,
   ): Promise<void> {
-    if (!channelId) return;
-    await this.options.notifications
-      .send({ kind, dedupeKey, channelId, payload })
+    const category = SECURITY_ALERT_CATEGORIES[kind];
+    if (!category) {
+      // Never send an alert that has no category: it could not be switched
+      // off or routed by the owner.
+      this.options.logger.error({ kind }, "staff alert has no notification category");
+      return;
+    }
+    await this.options.dispatcher
+      .dispatch({ category, kind, dedupeKey, fallbackChannelId, payload })
       .catch((error: unknown) => this.options.logger.error({ err: error, kind }, "staff alert failed"));
   }
 
@@ -210,7 +232,21 @@ export class VerificationService {
       isBot: input.isBot ?? false,
     });
 
-    if (input.isBot) return { outcome: "bot", verificationUrl: null };
+    if (input.isBot) {
+      await this.alertStaff("verification.bot_joined", `bot:${input.discordId}`, cfg.staffAlertChannelId, {
+        embeds: [
+          buildEmbed({
+            title: "Bot account joined",
+            color: EMBED_COLORS.info,
+            fields: [
+              { name: "Account", value: `<@${input.discordId}>`, inline: true },
+              { name: "Username", value: input.username.slice(0, 100), inline: true },
+            ],
+          }),
+        ],
+      });
+      return { outcome: "bot", verificationUrl: null };
+    }
     if (!cfg.enabled) {
       await upsertMemberVerification(db, {
         guildId,
@@ -590,6 +626,21 @@ export class VerificationService {
           finalRiskScore: verification.finalRiskScore,
         });
       }
+      // One alert per failed attempt, keyed by the attempt number.
+      const alertConfig = await this.config.get("verification");
+      await this.alertStaff("verification.captcha_failed", `captcha:${session.id}:${attemptNumber}`, alertConfig.staffAlertChannelId, {
+        embeds: [
+          buildEmbed({
+            title: attemptsLeft === 0 ? "Verification attempts exhausted" : "CAPTCHA validation failed",
+            color: attemptsLeft === 0 ? EMBED_COLORS.danger : EMBED_COLORS.warning,
+            fields: [
+              { name: "Member", value: `<@${session.discordId}>`, inline: true },
+              { name: "Attempts left", value: String(attemptsLeft), inline: true },
+              { name: "Reason", value: (result.reason ?? "invalid").slice(0, 200) },
+            ],
+          }),
+        ],
+      });
       return { ok: false, code: "captcha_failed", reason: result.reason, attemptsLeft };
     }
 

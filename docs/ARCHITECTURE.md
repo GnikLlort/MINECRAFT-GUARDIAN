@@ -56,7 +56,7 @@ packages/
   moderation/   cases, warnings, escalation, punishments, appeals, automod rules
   minecraft/    Java SLP + Bedrock (NetherNet / RakNet) clients, state machine, uptime
   community/    tickets, giveaways, polls, suggestions, events, leveling, economy, starboard
-  notifications/ delivery outbox with de-duplication keys, embed builders
+  notifications/ category catalog, routing, delivery outbox, channel directory, server setup
   analytics/    read models for the dashboard and aggregation jobs
 infrastructure/
   docker/       Dockerfiles + entrypoints
@@ -218,8 +218,9 @@ which is safe because the durable record is the incident row.
 `apps/dashboard` is a Next.js 16 App Router application with two audiences:
 
 - **Staff** — server-rendered pages (`/`, `/moderation`, `/security`,
-  `/minecraft`, `/community`, `/admin`) behind a session, plus a JSON API
-  under `/api/*`.
+  `/minecraft`, `/minecraft/[id]`, `/community`, `/notifications`,
+  `/notifications/history`, `/channels`, `/setup`, `/admin`) behind a session,
+  plus a JSON API under `/api/*`.
 - **Members** — the public verification page (`/verify`), which never needs a
   dashboard session.
 
@@ -250,16 +251,22 @@ that matters:
 | lockdown | `security.lockdown`, then owner-only |
 | role assignment, permission overrides | `administrators.manage` (owner only) |
 | backups | `backups.manage` |
+| notification routes, history, channel directory | `channels.manage` |
+| server setup, channel create / rename / visibility | owner only |
+| add, change, delete, check a Minecraft server; schedule maintenance | owner only |
 
 Revoking a role also revokes that account's sessions. A restore is not
 exposed over HTTP; it stays a console operation.
 
 **Sessions and CSRF.** `mg_session` is HttpOnly, `SameSite=Lax` and `Secure` in
 production, and only its hash is stored. `mg_csrf` is readable by the
-dashboard's own scripts; the single `ActionButton` component sends it as
+dashboard's own scripts; `ActionButton` and `src/lib/api.ts` send it as
 `x-csrf-token`. Login and the OAuth callback are rate-limited per client
 address, which requires `TRUST_PROXY_HOPS` to match the number of proxies in
-front of the application.
+front of the application. Authenticated mutations are rate-limited per account
+and address as well (`mutationRateLimiters` in `src/server/request.ts`), and a
+channel ID sent by the browser is never trusted: it is checked against the live
+guild before it is stored.
 
 **Health.** `GET /api/health` needs no session. It answers 200 with the
 database round-trip time, or 503 when the database is unreachable, and is what
@@ -382,3 +389,86 @@ because Docker is not available there. The stages were reproduced on the host
 instead: a manifest-only `pnpm install --frozen-lockfile` with and without
 `--prod`, every entry point started from the resulting trees, and a production
 dashboard build whose standalone server was started and probed over HTTP.
+
+## 14. Notifications and channels
+
+### Categories
+
+Every notification the application can send belongs to exactly one category
+(`packages/notifications/src/categories.ts`, ids such as `security.raid_alert`
+or `minecraft.offline`). A category is the unit the dashboard configures: one
+destination channel and one switch. Categories in the security, moderation and
+ticket groups are *sensitive*: they may only be routed to a channel ordinary
+members cannot read.
+
+### Routing
+
+`NotificationRouter` resolves the destination of every notification:
+
+1. A saved route decides. A route that is switched off sends nothing; a route
+   without a channel sends nothing either. There is no fallback once a
+   category has been configured.
+2. A category that was never configured uses the `fallbackChannelId` the
+   producer passes (the legacy setting of the feature, or the channel of the
+   entity the event belongs to). A producer may also pass `channelOverride`
+   (a server's own channel), which wins over everything while the category is
+   unconfigured.
+3. With no destination at all, a sensitive category is recorded as *skipped*
+   so the gap is visible in the history; the others are dropped.
+
+Routes are cached for five seconds, so a change made in the dashboard takes
+effect without restarting the bot or the worker.
+
+### Delivery
+
+`NotificationService` is an outbox in `notification_deliveries`. `reserve`
+claims the de-duplication key (a unique index) inside the caller's transaction,
+so an incident and its notification are committed together and a check can
+never be retried into a second alert. `deliver` leases the row for 60 seconds
+and posts it through the Discord gateway port. A transient failure (rate limit,
+network, 5xx) leaves the row pending with a backoff of 10 seconds to 15
+minutes; a deleted channel, a missing permission or an invalid payload fails
+it immediately. The worker's `notifications.retry` queue retries pending rows
+every 30 seconds, and the history page can retry one row by hand. The message
+payload is stored for delivery but never returned by the API.
+
+### Dashboard
+
+| Page | What it does |
+|---|---|
+| `/notifications` | One row per category: switch, destination, test, reset. Shows which channels the bot can post in and why a channel cannot be used. |
+| `/notifications/history` | Every delivery with status, attempts and error; filters by category, status and date; manual retry. |
+| `/channels` | Every text channel with its visibility, the bot's access and the categories routed to it. The owner can create, rename and apply a visibility preset. |
+| `/setup` | Automatic Server Setup (owner only). |
+| `/minecraft/[id]` | One server: status, daily uptime, incidents, recent checks, maintenance windows and, for the owner, its settings. |
+
+### Automatic Server Setup
+
+`ServerSetupService` never changes Discord before the owner has seen a plan
+and confirmed it. `plan` only reads the guild; `createDraft` stores the
+owner's choices; `confirm` records the approval; `apply` performs the work.
+Applying is resumable and idempotent: finished items are verified instead of
+repeated, a channel that already exists is adopted rather than duplicated, and
+at most one run per guild can be in progress. Nothing is ever deleted, the
+permission overwrites of a reused channel are left untouched unless the owner
+approves the preset, and a sensitive category is never linked to a public
+channel. Every step is written to the audit log (`channel_setup.*`,
+`channel.*`).
+
+### Minecraft
+
+Each server can have its own channel per event (offline, recovery, monitoring
+error, maintenance); an event without one uses the server's default channel,
+and a server without one uses the category destination. The status of a server
+only ever changes as the result of a check that actually ran: the check takes a
+row lock, writes the check, the incident and the notification in one
+transaction, and delivers after the commit. Dedupe keys (`offline:<incident>`,
+`recovery:<incident>`, `maintenance:started:<window>`, …) make every alert
+at-most-once.
+
+### Starboard
+
+The bot listens for reactions (`GuildMessageReactions`, a standard intent).
+When the configured emoji reaches the threshold, the message is posted to the
+starboard category once; the author's own star and bot reactions do not count.
+The feature is off until `community.config.starboard.enabled` is set.

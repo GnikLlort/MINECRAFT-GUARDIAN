@@ -1,5 +1,4 @@
 import {
-  AuditLogEvent,
   Client,
   Events,
   GatewayIntentBits,
@@ -23,10 +22,14 @@ import {
 import type { BotContext } from "./context.js";
 import { toDiscordPayloads } from "./definitions.js";
 import type { EventHandlers } from "./events.js";
+import { wasKicked } from "./audit.js";
+import type { CachedMessage } from "./events.js";
 import type { CommandInvocation, CommandRouter } from "./router.js";
 
-/** How long after a kick the audit-log entry is still accepted as evidence. */
-const KICK_EVIDENCE_MS = 15_000;
+export { wasKicked } from "./audit.js";
+
+/** How many recent messages are remembered for the delete / edit logs. */
+const MESSAGE_CACHE_LIMIT = 1000;
 
 export function createClient(options: { enableMessageContentIntent: boolean }): Client {
   const intents = [
@@ -34,9 +37,12 @@ export function createClient(options: { enableMessageContentIntent: boolean }): 
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.GuildModeration,
+    GatewayIntentBits.GuildMessageReactions,
   ];
   if (options.enableMessageContentIntent) intents.push(GatewayIntentBits.MessageContent);
-  return new Client({ intents, partials: [Partials.GuildMember] });
+  // Reactions on messages older than the cache arrive as partials and are
+  // fetched when they are handled.
+  return new Client({ intents, partials: [Partials.GuildMember, Partials.Message, Partials.Reaction] });
 }
 
 /** Reads the declared options from an interaction. Missing options are null. */
@@ -113,13 +119,6 @@ export function toInvocation(
   };
 }
 
-/** True when the audit log shows that the member was kicked just now. */
-export async function wasKicked(ctx: BotContext, userId: string): Promise<boolean> {
-  const entries = await ctx.discord.getAuditLogs({ type: AuditLogEvent.MemberKick, limit: 10 });
-  const cutoff = Date.now() - KICK_EVIDENCE_MS;
-  return entries.some((entry) => entry.targetId === userId && Date.parse(entry.createdAt) >= cutoff);
-}
-
 export function attachHandlers(
   client: Client,
   deps: { ctx: BotContext; router: CommandRouter; handlers: EventHandlers },
@@ -127,6 +126,16 @@ export function attachHandlers(
   const { ctx } = deps;
   const onFailure = (event: string) => (error: unknown) =>
     ctx.logger.error({ err: error, event }, "gateway event failed");
+  // A deleted message cannot be fetched any more, so the bot remembers the
+  // messages it has seen. Only the most recent ones are kept.
+  const recent = new Map<string, CachedMessage>();
+  const remember = (id: string, message: CachedMessage): void => {
+    recent.set(id, message);
+    if (recent.size > MESSAGE_CACHE_LIMIT) {
+      const oldest = recent.keys().next().value;
+      if (oldest !== undefined) recent.delete(oldest);
+    }
+  };
 
   client.on(Events.InteractionCreate, (interaction) => {
     if (!interaction.isChatInputCommand() || !interaction.inCachedGuild()) return;
@@ -158,6 +167,11 @@ export function attachHandlers(
 
   client.on(Events.MessageCreate, (message) => {
     if (!message.inGuild() || message.guildId !== ctx.guildId) return;
+    remember(message.id, {
+      authorId: message.author.id,
+      content: message.content,
+      attachmentNames: [...message.attachments.values()].map((attachment) => attachment.name),
+    });
     void deps.handlers
       .message({
         messageId: message.id,
@@ -172,6 +186,58 @@ export function attachHandlers(
         roleIds: message.member ? [...message.member.roles.cache.keys()] : [],
       })
       .catch(onFailure("messageCreate"));
+  });
+
+  client.on(Events.MessageDelete, (message) => {
+    if (!message.inGuild() || message.guildId !== ctx.guildId) return;
+    const cached = recent.get(message.id) ?? null;
+    recent.delete(message.id);
+    void deps.handlers.messageDelete({ messageId: message.id, channelId: message.channelId, cached }).catch(onFailure("messageDelete"));
+  });
+
+  client.on(Events.MessageBulkDelete, (messages, channel) => {
+    if (!channel.guildId || channel.guildId !== ctx.guildId) return;
+    const ids = [...messages.keys()];
+    for (const id of ids) recent.delete(id);
+    void deps.handlers.messageBulkDelete({ channelId: channel.id, messageIds: ids }).catch(onFailure("messageBulkDelete"));
+  });
+
+  client.on(Events.MessageUpdate, (_previous, message) => {
+    if (!message.inGuild() || message.guildId !== ctx.guildId) return;
+    const cached = recent.get(message.id) ?? null;
+    remember(message.id, {
+      authorId: message.author.id,
+      content: message.content,
+      attachmentNames: [...message.attachments.values()].map((attachment) => attachment.name),
+    });
+    void deps.handlers
+      .messageUpdate({
+        messageId: message.id,
+        channelId: message.channelId,
+        authorId: message.author.id,
+        content: message.content,
+        previousContent: cached?.content ?? null,
+      })
+      .catch(onFailure("messageUpdate"));
+  });
+
+  client.on(Events.MessageReactionAdd, (reaction, user) => {
+    if (reaction.message.guildId !== ctx.guildId) return;
+    void (async () => {
+      const full = reaction.partial ? await reaction.fetch() : reaction;
+      const message = full.message.partial ? await full.message.fetch() : full.message;
+      if (message.author === null || message.author.bot) return;
+      await deps.handlers.reactionAdd({
+        messageId: message.id,
+        channelId: message.channelId,
+        authorId: message.author.id,
+        content: message.content,
+        emoji: full.emoji.toString(),
+        stars: full.count,
+        userId: user.id,
+        userIsBot: user.bot,
+      });
+    })().catch(onFailure("messageReactionAdd"));
   });
 
   client.on(Events.GuildMemberRemove, (member) => {

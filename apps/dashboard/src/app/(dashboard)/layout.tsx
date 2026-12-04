@@ -7,12 +7,20 @@ import { can, requirePageSession } from "@/server/page";
 
 export const dynamic = "force-dynamic";
 
-const NAV: { href: string; label: string; permissions: Permission[] }[] = [
+const NAV: { href: string; label: string; permissions: Permission[]; ownerOnly?: boolean }[] = [
   { href: "/", label: "Overview", permissions: ["analytics.view"] },
   { href: "/moderation", label: "Moderation", permissions: ["moderation.view"] },
   { href: "/security", label: "Security", permissions: ["security.view"] },
   { href: "/minecraft", label: "Minecraft", permissions: ["minecraft.view"] },
   { href: "/community", label: "Community", permissions: ["community.view", "tickets.view"] },
+  { href: "/notifications", label: "Notifications", permissions: ["channels.manage"] },
+  { href: "/channels", label: "Channels", permissions: ["channels.manage"] },
+  {
+    href: "/setup",
+    label: "Server Setup",
+    permissions: [],
+    ownerOnly: true,
+  },
   {
     href: "/admin",
     label: "Administration",
@@ -23,7 +31,7 @@ const NAV: { href: string; label: string; permissions: Permission[] }[] = [
 export default async function DashboardLayout({ children }: { children: ReactNode }) {
   const { session } = await requirePageSession();
   const items = NAV.filter(
-    (item) => session.isOwner || item.permissions.some((permission) => can(session, permission)),
+    (item) => (item.ownerOnly ? session.isOwner : session.isOwner || item.permissions.some((permission) => can(session, permission))),
   );
 
   return (

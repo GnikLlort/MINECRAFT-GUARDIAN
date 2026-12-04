@@ -15,6 +15,7 @@ import {
   type TicketMessageRow,
   type TicketRow,
 } from "@guardian/database";
+import { EMBED_COLORS, buildEmbed, type NotificationDispatcher } from "@guardian/notifications";
 import {
   ConflictError,
   DISCORD_CHANNEL_TYPE,
@@ -33,6 +34,8 @@ export interface TicketServiceOptions {
   settings: SettingsRepository;
   logger: Logger;
   guildId: string;
+  /** Resolves the destination of every ticket notification. */
+  dispatcher: NotificationDispatcher;
 }
 
 const OWNER_OPEN = ["ViewChannel", "SendMessages", "ReadMessageHistory", "AttachFiles"];
@@ -76,7 +79,65 @@ export class TicketService {
 
     const updated = (await updateTicket(db, ticket.id, { channelId })) ?? ticket;
     await addTicketEvent(db, { ticketId: ticket.id, actorDiscordId: input.actorId, eventType: "opened", metadata: { channelId } });
+    await this.notify("tickets.new", `ticket-new:${ticket.id}`, updated, "New ticket", `${subject} (${ticket.type})`, input.ownerId, EMBED_COLORS.info);
     return updated;
+  }
+
+  /**
+   * Sends one ticket notification and one support-activity log entry.
+   * Staff-only content: the router refuses to deliver it to a channel every
+   * member can read.
+   */
+  private async notify(
+    category: string,
+    dedupeKey: string,
+    ticket: TicketRow,
+    title: string,
+    detail: string,
+    actorId: string,
+    color: number,
+  ): Promise<void> {
+    const config = await this.getConfig();
+    await this.options.dispatcher
+      .dispatch({
+        category,
+        dedupeKey,
+        subject: `Ticket #${ticket.number}`,
+        fallbackChannelId: config.tickets.transcriptChannelId,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: `${title} — ticket #${ticket.number}`,
+              description: detail,
+              color,
+              fields: [
+                { name: "Member", value: `<@${ticket.ownerDiscordId}>`, inline: true },
+                { name: "By", value: `<@${actorId}>`, inline: true },
+                ...(ticket.channelId ? [{ name: "Channel", value: `<#${ticket.channelId}>`, inline: true }] : []),
+              ],
+            }),
+          ],
+        },
+      })
+      .catch((error: unknown) => this.options.logger.error({ err: error, ticketId: ticket.id, category }, "ticket notification failed"));
+    await this.options.dispatcher
+      .dispatch({
+        category: "tickets.support_activity",
+        dedupeKey: `${dedupeKey}:activity`,
+        subject: `Ticket #${ticket.number}`,
+        fallbackChannelId: config.tickets.transcriptChannelId,
+        payload: {
+          embeds: [
+            buildEmbed({
+              title: `Ticket #${ticket.number}: ${title.toLowerCase()}`,
+              description: detail,
+              color: EMBED_COLORS.neutral,
+              fields: [{ name: "By", value: `<@${actorId}>`, inline: true }],
+            }),
+          ],
+        },
+      })
+      .catch((error: unknown) => this.options.logger.error({ err: error, ticketId: ticket.id }, "ticket activity log failed"));
   }
 
   private async createChannel(ticket: TicketRow, ownerId: string, config: CommunityConfig): Promise<string> {
@@ -114,6 +175,23 @@ export class TicketService {
     const updated = await updateTicket(this.options.db, ticket.id, { status: "claimed", claimedBy: input.staffId });
     await addTicketEvent(this.options.db, { ticketId: ticket.id, actorDiscordId: input.staffId, eventType: "claimed" });
     if (!updated) throw new NotFoundError("Ticket not found");
+    await this.notify("tickets.assignment", `ticket-claimed:${ticket.id}`, updated, "Ticket claimed", ticket.subject, input.staffId, EMBED_COLORS.info);
+    return updated;
+  }
+
+  /** Marks an open ticket as escalated and notifies staff. */
+  async escalate(input: { ticketId: string; actorId: string; reason: string }): Promise<TicketRow> {
+    const ticket = await this.requireOpen(input.ticketId);
+    const reason = sanitizePlainText(input.reason, 500);
+    if (reason.length < 3) throw new ValidationError("Give a reason for the escalation");
+    const updated = await updateTicket(this.options.db, ticket.id, {
+      escalatedAt: new Date(),
+      escalatedBy: input.actorId,
+      escalationReason: reason,
+    });
+    await addTicketEvent(this.options.db, { ticketId: ticket.id, actorDiscordId: input.actorId, eventType: "escalated", metadata: { reason } });
+    if (!updated) throw new NotFoundError("Ticket not found");
+    await this.notify("tickets.escalation", `ticket-escalated:${ticket.id}`, updated, "Ticket escalated", reason, input.actorId, EMBED_COLORS.warning);
     return updated;
   }
 
@@ -142,6 +220,7 @@ export class TicketService {
     }
     await addTicketEvent(db, { ticketId: ticket.id, actorDiscordId: input.actorId, eventType: "closed", metadata: { reason } });
     if (!updated) throw new NotFoundError("Ticket not found");
+    await this.notify("tickets.closure", `ticket-closed:${ticket.id}`, updated, "Ticket closed", reason, input.actorId, EMBED_COLORS.neutral);
     return updated;
   }
 
@@ -162,6 +241,15 @@ export class TicketService {
     const updated = await updateTicket(db, ticket.id, { status: "open", reopenedAt: new Date(), closedBy: null, closedAt: null });
     await addTicketEvent(db, { ticketId: ticket.id, actorDiscordId: input.actorId, eventType: "reopened" });
     if (!updated) throw new NotFoundError("Ticket not found");
+    await this.notify(
+      "tickets.support_activity",
+      `ticket-reopened:${ticket.id}`,
+      updated,
+      "Ticket reopened",
+      ticket.subject,
+      input.actorId,
+      EMBED_COLORS.info,
+    );
     return updated;
   }
 

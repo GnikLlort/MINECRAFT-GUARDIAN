@@ -10,6 +10,7 @@ import {
   ExternalServiceError,
   ForbiddenError,
   NotFoundError,
+  RateLimitError,
   ValidationError,
   type DiscordAuditLogEntry,
   type DiscordChannel,
@@ -27,6 +28,7 @@ import {
   type FetchMessagesOptions,
   type Logger,
   type OverwritePermissions,
+  type UpdateChannelInput,
 } from "@guardian/shared";
 
 /* -------------------------------------------------------------------------- */
@@ -229,6 +231,19 @@ function isDiscordApiError(error: unknown): error is DiscordAPIError {
 }
 
 /**
+ * `@discordjs/rest` throws this when a rate limit is still in force after
+ * its own retries. It is matched by shape so this package does not need a
+ * direct dependency on the transport library.
+ */
+function isRateLimitError(error: unknown): error is Error & { timeToReset: number } {
+  return (
+    error instanceof Error &&
+    error.name.startsWith("RateLimitError") &&
+    typeof (error as { timeToReset?: unknown }).timeToReset === "number"
+  );
+}
+
+/**
  * discord.js REST implementation of the `DiscordGateway` port.
  *
  * Used by the bot, the dashboard and the worker so that a Discord action
@@ -267,8 +282,15 @@ export class DiscordRestGateway implements DiscordGateway {
   }
 
   private fail(context: string, error: unknown): never {
+    // Rate limits are transient: the caller decides when to try again.
+    if (isRateLimitError(error)) {
+      throw new RateLimitError(Math.max(1, Math.ceil(error.timeToReset / 1000)), `${context}: Discord rate limited the request`);
+    }
     if (isDiscordApiError(error)) {
       const code = Number(error.code);
+      if (error.status === 429) {
+        throw new RateLimitError(5, `${context}: Discord rate limited the request`);
+      }
       if (error.status === 404 || [UNKNOWN_MEMBER, UNKNOWN_USER, UNKNOWN_CHANNEL, UNKNOWN_MESSAGE, UNKNOWN_ROLE].includes(code)) {
         throw new NotFoundError(`${context}: not found`);
       }
@@ -279,6 +301,9 @@ export class DiscordRestGateway implements DiscordGateway {
       throw new ExternalServiceError(`${context}: Discord API error ${error.status} (code ${code})`, { cause: error });
     }
     if (error instanceof HTTPError) {
+      if (error.status === 429) {
+        throw new RateLimitError(5, `${context}: Discord rate limited the request`);
+      }
       throw new ExternalServiceError(`${context}: Discord API returned ${error.status}`, { cause: error });
     }
     throw new ExternalServiceError(`${context}: Discord request failed`, { cause: error });
@@ -446,9 +471,15 @@ export class DiscordRestGateway implements DiscordGateway {
     return raw.map((channel) => toChannel(channel, this.guildId));
   }
 
+  /**
+   * Returns a channel of the configured guild, or null when it does not
+   * exist or belongs to another guild. A channel of another guild is never
+   * exposed, so it can never be used as a notification destination.
+   */
   async getChannel(channelId: string): Promise<DiscordChannel | null> {
     try {
       const raw = await this.call<RawChannel>("get channel", () => this.rest.get(Routes.channel(channelId)));
+      if (raw.guild_id !== this.guildId) return null;
       return toChannel(raw, this.guildId);
     } catch (error) {
       if (error instanceof NotFoundError) return null;
@@ -474,6 +505,18 @@ export class DiscordRestGateway implements DiscordGateway {
         },
         reason: input.reason,
       }),
+    );
+    return toChannel(raw, this.guildId);
+  }
+
+  async updateChannel(channelId: string, input: UpdateChannelInput, reason: string): Promise<DiscordChannel> {
+    const body: Record<string, unknown> = {};
+    if (input.name !== undefined) body.name = input.name;
+    if (input.topic !== undefined) body.topic = input.topic;
+    if (input.parentId !== undefined) body.parent_id = input.parentId;
+    if (input.position !== undefined) body.position = input.position;
+    const raw = await this.call<RawChannel>("update channel", () =>
+      this.rest.patch(Routes.channel(channelId), { body, reason }),
     );
     return toChannel(raw, this.guildId);
   }

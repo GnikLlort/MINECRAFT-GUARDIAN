@@ -10,7 +10,7 @@ import {
   type MinecraftServerRow,
 } from "@guardian/database";
 import { MinecraftMonitor, PingError, isStale, type PingResult } from "@guardian/minecraft";
-import { NotificationService } from "@guardian/notifications";
+import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { bootstrapOwner } from "@guardian/permissions";
 import { ValidationError, createLogger } from "@guardian/shared";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
@@ -72,7 +72,7 @@ beforeEach(async () => {
   pingImpl = async () => ONLINE;
   monitor = new MinecraftMonitor({
     db,
-    notifications: new NotificationService(db, discord, logger),
+    dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
     logger,
     ping: (server) => pingImpl(server),
     now: () => clock.now,

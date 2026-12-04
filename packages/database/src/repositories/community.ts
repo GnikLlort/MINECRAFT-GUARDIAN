@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, inArray, lte, sql, type SQL } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lte, sql, type SQL } from "drizzle-orm";
 import type { Database, DbExecutor, DbTransaction } from "../client.js";
 import { ECONOMY_MAX_BALANCE } from "../schema/community.js";
 import {
@@ -572,6 +572,42 @@ export async function listDueGiveaways(db: Database, now = new Date()): Promise<
     .where(and(inArray(giveaways.status, ["scheduled", "active"]), lte(giveaways.endsAt, now)));
 }
 
+/**
+ * Active giveaways that end within `until` and have not been reminded yet.
+ * The reminder is sent once; `endingReminderAt` records that it was queued.
+ */
+export async function listGiveawaysEndingSoon(
+  db: Database,
+  now: Date,
+  until: Date,
+): Promise<GiveawayRow[]> {
+  return db
+    .select()
+    .from(giveaways)
+    .where(
+      and(
+        inArray(giveaways.status, ["scheduled", "active"]),
+        gt(giveaways.endsAt, now),
+        lte(giveaways.endsAt, until),
+        isNull(giveaways.endingReminderAt),
+      ),
+    )
+    .orderBy(asc(giveaways.endsAt));
+}
+
+export async function markGiveawayReminderSent(
+  db: DbExecutor,
+  id: string,
+  at = new Date(),
+): Promise<boolean> {
+  const rows = await db
+    .update(giveaways)
+    .set({ endingReminderAt: at, updatedAt: at })
+    .where(and(eq(giveaways.id, id), isNull(giveaways.endingReminderAt)))
+    .returning({ id: giveaways.id });
+  return rows.length > 0;
+}
+
 export async function listGiveaways(
   db: Database,
   filters: { status?: GiveawayRow["status"]; page: number; pageSize: number },
@@ -771,6 +807,22 @@ export async function createEvent(
 
 export async function getEvent(db: Database, id: string): Promise<EventRow | null> {
   return (await db.query.events.findFirst({ where: eq(events.id, id) })) ?? null;
+}
+
+/** Scheduled events that start between `from` and `to` and have no reminder yet. */
+export async function listEventsStartingSoon(db: Database, from: Date, to: Date): Promise<EventRow[]> {
+  return db
+    .select()
+    .from(events)
+    .where(
+      and(
+        eq(events.status, "scheduled"),
+        isNull(events.reminderSentAt),
+        gte(events.startsAt, from),
+        lte(events.startsAt, to),
+      ),
+    )
+    .orderBy(asc(events.startsAt));
 }
 
 export async function updateEvent(db: DbExecutor, id: string, patch: Partial<typeof events.$inferInsert>): Promise<EventRow | null> {

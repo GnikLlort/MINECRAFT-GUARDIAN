@@ -5,7 +5,7 @@ import { DiscordOAuthClient, DiscordRestGateway } from "@guardian/discord";
 import { AnalyticsService } from "@guardian/analytics";
 import { MinecraftMonitor } from "@guardian/minecraft";
 import { AutomodService, ModerationService } from "@guardian/moderation";
-import { NotificationService } from "@guardian/notifications";
+import { ChannelDirectory, NotificationRouter, NotificationService, ServerSetupService } from "@guardian/notifications";
 import { AuthorizationService, bootstrapOwner } from "@guardian/permissions";
 import { LockdownService, SecurityConfigService, VerificationService } from "@guardian/security";
 import { createLogger, type DiscordGateway, type Logger } from "@guardian/shared";
@@ -22,6 +22,12 @@ export interface Services {
   authz: AuthorizationService;
   settings: SettingsRepository;
   notifications: NotificationService;
+  /** Routes every notification to the channel configured for its category. */
+  dispatcher: NotificationRouter;
+  /** The guild's channels with the bot's permissions on each one. */
+  channelDirectory: ChannelDirectory;
+  /** The "Set Up My Discord Server" wizard. */
+  serverSetup: ServerSetupService;
   security: SecurityConfigService;
   verification: VerificationService;
   lockdown: LockdownService;
@@ -72,12 +78,15 @@ export function createServices(options: ServicesOptions): Services {
   const settings = new SettingsRepository(db);
   const authz = new AuthorizationService(db, config.ownerDiscordId);
   const notifications = new NotificationService(db, discord, logger);
+  const dispatcher = new NotificationRouter({ db, notifications, logger });
+  const channelDirectory = new ChannelDirectory({ db, discord, logger });
+  const serverSetup = new ServerSetupService({ db, discord, logger, directory: channelDirectory, router: dispatcher });
   const security = new SecurityConfigService(settings, db);
   const verification = new VerificationService({
     db,
     discord,
     settings,
-    notifications,
+    dispatcher,
     logger,
     ownerDiscordId: config.ownerDiscordId,
     publicBaseUrl: config.appUrl,
@@ -85,12 +94,12 @@ export function createServices(options: ServicesOptions): Services {
     expectedHostname: config.appHostname,
     fetchImpl: options.turnstileFetch,
   });
-  const lockdown = new LockdownService(db, discord, logger);
+  const lockdown = new LockdownService(db, discord, logger, dispatcher);
   const moderation = new ModerationService({
     db,
     discord,
     settings,
-    notifications,
+    dispatcher,
     authz,
     logger,
     ownerDiscordId: config.ownerDiscordId,
@@ -106,11 +115,11 @@ export function createServices(options: ServicesOptions): Services {
     async (discordId) => (await authz.getHighestRank(discordId)) > 0,
     options.botUserId ?? "",
   );
-  const monitor = new MinecraftMonitor({ db, notifications, logger });
-  const tickets = new TicketService({ db, discord, settings, logger, guildId: config.discordGuildId });
+  const monitor = new MinecraftMonitor({ db, dispatcher, logger });
+  const tickets = new TicketService({ db, discord, settings, logger, guildId: config.discordGuildId, dispatcher });
   const economy = new EconomyService({ db, discord, settings, logger, guildId: config.discordGuildId });
-  const engagement = new EngagementService({ db, discord, settings, logger, guildId: config.discordGuildId });
-  const giveaways = new GiveawayService({ db, discord, settings, logger, guildId: config.discordGuildId });
+  const engagement = new EngagementService({ db, discord, settings, logger, guildId: config.discordGuildId, dispatcher });
+  const giveaways = new GiveawayService({ db, discord, settings, logger, guildId: config.discordGuildId, dispatcher });
   const analytics = new AnalyticsService(db);
   const auth = new AuthService({
     db,
@@ -132,6 +141,9 @@ export function createServices(options: ServicesOptions): Services {
     authz,
     settings,
     notifications,
+    dispatcher,
+    channelDirectory,
+    serverSetup,
     security,
     verification,
     lockdown,

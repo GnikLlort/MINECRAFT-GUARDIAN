@@ -61,6 +61,24 @@ import {
   handleUpdateServer,
 } from "../../apps/dashboard/src/server/routes/minecraft.js";
 import {
+  handleListHistory,
+  handleListRoutes,
+  handleResetRoute,
+  handleRetryDelivery,
+  handleSaveRoute,
+  handleTestRoute,
+} from "../../apps/dashboard/src/server/routes/notifications.js";
+import {
+  handleApplySetup,
+  handleConfirmSetup,
+  handleCreateChannel,
+  handleCreateSetupDraft,
+  handleGetSetupOperation,
+  handleRenameChannel,
+  handleSetChannelVisibility,
+  handleSetupPlan,
+} from "../../apps/dashboard/src/server/routes/setup.js";
+import {
   handleDeleteCase,
   handleEditCase,
   handleGetCase,
@@ -108,7 +126,10 @@ const APP_URL = "https://guardian.example.com";
 const NEW_MEMBER_ROLE = "910000000000000001";
 const VERIFIED_ROLE = "910000000000000002";
 const STAFF_CHANNEL = "920000000000000001";
+const PUBLIC_CHANNEL = "920000000000000002";
 const QUARANTINE_ROLE = "910000000000000003";
+const STAFF_ROLE = "910000000000000004";
+const BOT_ID = "999999999999999999";
 
 const logger = createLogger({ service: "dashboard-routes-test", level: "fatal" });
 
@@ -1129,18 +1150,23 @@ describe("minecraft routes", () => {
     return ((await bodyOf(response)).server as { id: string }).id;
   }
 
-  it("creates, reads, updates, checks and deletes a server", async () => {
+  it("lets only the owner create, update, check and delete a server", async () => {
     const admin = await login(ADMIN);
-    const serverId = await createServer(admin);
-
-    const mod = await login(MOD);
+    // Even an administrator cannot change what is monitored.
     expect(
       (
         await handleCreateServer(
-          post(mod, "/api/minecraft/servers", { name: "Nope", edition: "java", address: "127.0.0.1" }),
+          post(admin, "/api/minecraft/servers", { name: "Nope", edition: "java", address: "127.0.0.1" }),
           deps,
         )
       ).status,
+    ).toBe(403);
+
+    const owner = await login(OWNER);
+    const serverId = await createServer(owner);
+    const mod = await login(MOD);
+    expect(
+      (await handleCheckServer(post(mod, `/api/minecraft/servers/${serverId}/check`), deps, serverId)).status,
     ).toBe(403);
 
     const listed = await bodyOf(await handleListServers(get(mod, "/api/minecraft/servers"), deps));
@@ -1152,8 +1178,8 @@ describe("minecraft routes", () => {
     const updated = await handleUpdateServer(
       req(`/api/minecraft/servers/${serverId}`, {
         method: "PATCH",
-        cookie: admin.cookie,
-        csrf: admin.csrf,
+        cookie: owner.cookie,
+        csrf: owner.csrf,
         body: { name: "Survival 2" },
       }),
       deps,
@@ -1161,9 +1187,37 @@ describe("minecraft routes", () => {
     );
     expect(((await bodyOf(updated)).server as { name: string }).name).toBe("Survival 2");
 
+    // A mutation without the CSRF token is refused before anything runs.
+    expect(
+      (
+        await handleUpdateServer(
+          req(`/api/minecraft/servers/${serverId}`, {
+            method: "PATCH",
+            cookie: owner.cookie,
+            body: { name: "Survival 3" },
+          }),
+          deps,
+          serverId,
+        )
+      ).status,
+    ).toBe(403);
+
+    // A channel of another server is never accepted as a destination.
+    const foreign = await handleUpdateServer(
+      req(`/api/minecraft/servers/${serverId}`, {
+        method: "PATCH",
+        cookie: owner.cookie,
+        csrf: owner.csrf,
+        body: { offlineChannelId: "123456789012345678" },
+      }),
+      deps,
+      serverId,
+    );
+    expect(foreign.status).toBe(400);
+
     // Nothing listens on the port, so the check fails fast and records it.
     const checked = await handleCheckServer(
-      post(mod, `/api/minecraft/servers/${serverId}/check`),
+      post(owner, `/api/minecraft/servers/${serverId}/check`),
       deps,
       serverId,
     );
@@ -1171,7 +1225,7 @@ describe("minecraft routes", () => {
     expect(((await bodyOf(checked)).outcome as { check: { online: boolean } }).check.online).toBe(false);
 
     const window = await handleCreateMaintenance(
-      post(admin, `/api/minecraft/servers/${serverId}/maintenance`, {
+      post(owner, `/api/minecraft/servers/${serverId}/maintenance`, {
         title: "Upgrade",
         startsAt: new Date(Date.now() + 3_600_000).toISOString(),
         endsAt: new Date(Date.now() + 7_200_000).toISOString(),
@@ -1182,7 +1236,7 @@ describe("minecraft routes", () => {
     expect(window.status).toBe(201);
 
     const badWindow = await handleCreateMaintenance(
-      post(admin, `/api/minecraft/servers/${serverId}/maintenance`, {
+      post(owner, `/api/minecraft/servers/${serverId}/maintenance`, {
         title: "Upgrade",
         startsAt: new Date(Date.now() + 7_200_000).toISOString(),
         endsAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -1207,10 +1261,328 @@ describe("minecraft routes", () => {
           serverId,
         )
       ).status,
+    ).toBe(403);
+    expect(
+      (
+        await handleDeleteServer(
+          req(`/api/minecraft/servers/${serverId}`, {
+            method: "DELETE",
+            cookie: owner.cookie,
+            csrf: owner.csrf,
+          }),
+          deps,
+          serverId,
+        )
+      ).status,
     ).toBe(200);
     expect(
       (await handleGetServer(get(mod, `/api/minecraft/servers/${serverId}`), deps, serverId)).status,
     ).toBe(404);
+  });
+});
+
+/**
+ * A guild the channel directory can reason about: an @everyone role that
+ * grants the bot its permissions, a public channel and a staff-only channel.
+ */
+function seedChannelGuild(): void {
+  const permissions = ["ViewChannel", "SendMessages", "EmbedLinks", "ReadMessageHistory", "AttachFiles", "ManageChannels", "ManageRoles"];
+  discord.roles.set(GUILD, {
+    id: GUILD,
+    name: "@everyone",
+    position: 0,
+    managed: false,
+    mentionable: false,
+    hoist: false,
+    color: 0,
+    permissions,
+  });
+  discord.roles.set(STAFF_ROLE, {
+    id: STAFF_ROLE,
+    name: "Staff",
+    position: 1,
+    managed: false,
+    mentionable: false,
+    hoist: false,
+    color: 0,
+    permissions: ["ViewChannel"],
+  });
+  discord.addMember({
+    user: { id: BOT_ID, username: "Guardian", globalName: null, discriminator: null, avatarUrl: null, bot: true },
+    nick: null,
+    roleIds: [],
+    joinedAt: null,
+    communicationDisabledUntil: null,
+    pending: false,
+  });
+  discord.addChannel({ id: PUBLIC_CHANNEL, name: "general", type: 0 });
+  const staff = discord.channels.get(STAFF_CHANNEL);
+  if (staff) {
+    staff.overwrites = [
+      { id: GUILD, type: "role", allow: [], deny: ["ViewChannel"] },
+      { id: STAFF_ROLE, type: "role", allow: ["ViewChannel", "ReadMessageHistory"], deny: [] },
+      { id: BOT_ID, type: "member", allow: ["ViewChannel", "SendMessages", "EmbedLinks", "ReadMessageHistory"], deny: [] },
+    ];
+  }
+}
+
+describe("notification routes", () => {
+  beforeEach(() => {
+    seedChannelGuild();
+  });
+
+  it("lists every category with the channels the bot can post in", async () => {
+    const admin = await login(ADMIN);
+    const response = await handleListRoutes(get(admin, "/api/notifications/routes"), deps);
+    expect(response.status).toBe(200);
+    const body = await bodyOf(response);
+    const routes = body.routes as { category: string; configured: boolean }[];
+    expect(routes.length).toBeGreaterThan(40);
+    expect(routes.every((route) => route.configured === false)).toBe(true);
+    const channels = body.channels as { id: string; visibility: string; permissionsOk: boolean }[];
+    expect(channels.map((channel) => channel.id).sort()).toEqual([PUBLIC_CHANNEL, STAFF_CHANNEL].sort());
+    expect(channels.find((channel) => channel.id === STAFF_CHANNEL)?.visibility).toBe("restricted");
+    expect(channels.find((channel) => channel.id === PUBLIC_CHANNEL)?.visibility).toBe("public");
+
+    // A moderator has no channel permission.
+    const mod = await login(MOD);
+    expect((await handleListRoutes(get(mod, "/api/notifications/routes"), deps)).status).toBe(403);
+  });
+
+  it("saves, tests and resets a route, and refuses unsafe destinations", async () => {
+    const admin = await login(ADMIN);
+    const save = (category: string, body: unknown, jar = admin): Promise<Response> =>
+      handleSaveRoute(
+        req(`/api/notifications/routes/${category}`, { method: "PUT", cookie: jar.cookie, csrf: jar.csrf, body }),
+        deps,
+        category,
+      );
+
+    // Staff-only content may not be routed to a channel every member reads.
+    expect((await save("security.raid_alert", { channelId: PUBLIC_CHANNEL, enabled: true })).status).toBe(400);
+    // A channel of another server, or one that does not exist, is refused.
+    expect((await save("community.level_up", { channelId: "123456789012345678", enabled: true })).status).toBe(400);
+    expect((await save("community.nope", { channelId: PUBLIC_CHANNEL, enabled: true })).status).toBe(400);
+    // Without the CSRF token nothing is saved.
+    expect(
+      (
+        await handleSaveRoute(
+          req("/api/notifications/routes/community.level_up", {
+            method: "PUT",
+            cookie: admin.cookie,
+            body: { channelId: PUBLIC_CHANNEL, enabled: true },
+          }),
+          deps,
+          "community.level_up",
+        )
+      ).status,
+    ).toBe(403);
+
+    const saved = await save("community.level_up", { channelId: PUBLIC_CHANNEL, enabled: true });
+    expect(saved.status).toBe(200);
+    expect(((await bodyOf(saved)).route as { channelId: string }).channelId).toBe(PUBLIC_CHANNEL);
+    expect(await countAudit("notification.route.updated")).toBe(1);
+
+    const staff = await save("security.raid_alert", { channelId: STAFF_CHANNEL, enabled: true });
+    expect(staff.status).toBe(200);
+
+    // The test notification really reaches Discord.
+    const tested = await handleTestRoute(
+      post(admin, "/api/notifications/routes/community.level_up/test"),
+      deps,
+      "community.level_up",
+    );
+    expect(tested.status).toBe(200);
+    expect((await bodyOf(tested)).delivered).toBe(true);
+    expect(discord.messages.some((message) => message.channelId === PUBLIC_CHANNEL)).toBe(true);
+    expect(await countAudit("notification.test.sent")).toBe(1);
+
+    // A switched-off route records the choice and sends nothing on its own.
+    expect((await save("community.poll", { channelId: PUBLIC_CHANNEL, enabled: false })).status).toBe(200);
+
+    const history = await handleListHistory(get(admin, "/api/notifications/history?category=community.level_up"), deps);
+    expect(history.status).toBe(200);
+    const historyBody = await bodyOf(history);
+    const items = historyBody.items as { id: string; status: string; payload?: unknown }[];
+    expect(items.length).toBe(1);
+    expect(items[0]?.status).toBe("sent");
+    // The message content is never returned to the browser.
+    expect(items[0]?.payload).toBeUndefined();
+    expect((historyBody.summary7d as Record<string, number>).sent).toBe(1);
+
+    // A delivered notification does not need a retry.
+    expect(
+      (await handleRetryDelivery(post(admin, `/api/notifications/history/${items[0]!.id}/retry`), deps, items[0]!.id)).status,
+    ).toBe(409);
+
+    const reset = await handleResetRoute(
+      req("/api/notifications/routes/community.level_up", { method: "DELETE", cookie: admin.cookie, csrf: admin.csrf }),
+      deps,
+      "community.level_up",
+    );
+    expect(reset.status).toBe(200);
+    expect((await bodyOf(reset)).removed).toBe(true);
+    expect(await countAudit("notification.route.reset")).toBe(1);
+  });
+
+  it("rejects unknown filters in the history", async () => {
+    const admin = await login(ADMIN);
+    expect((await handleListHistory(get(admin, "/api/notifications/history?status=weird"), deps)).status).toBe(400);
+    expect((await handleListHistory(get(admin, "/api/notifications/history?category=nope"), deps)).status).toBe(400);
+    expect((await handleListHistory(get(admin, "/api/notifications/history?from=not-a-date"), deps)).status).toBe(400);
+  });
+});
+
+describe("setup routes", () => {
+  beforeEach(() => {
+    seedChannelGuild();
+  });
+
+  it("plans, confirms and applies a setup without creating anything before confirmation", async () => {
+    const owner = await login(OWNER);
+    const admin = await login(ADMIN);
+    // Only the owner can run the setup, whatever permissions staff hold.
+    expect((await handleSetupPlan(get(admin, "/api/setup/plan"), deps)).status).toBe(403);
+    expect((await handleSetupPlan(get(owner, "/api/setup/plan"), deps)).status).toBe(200);
+
+    const before = discord.callsTo("createChannel").length;
+    const draft = await handleCreateSetupDraft(
+      post(owner, "/api/setup/operations", {
+        groups: ["SECURITY"],
+        staffRoleIds: [STAFF_ROLE],
+        rolesToCreate: [],
+        items: [
+          { key: "category:SECURITY", action: "create" },
+          { key: "security-alerts", action: "create" },
+          { key: "raid-alerts", action: "create" },
+          { key: "verification-logs", action: "skip" },
+        ],
+      }),
+      deps,
+    );
+    expect(draft.status).toBe(201);
+    const operationId = ((await bodyOf(draft)).operation as { id: string }).id;
+    // A draft only writes to the database.
+    expect(discord.callsTo("createChannel").length).toBe(before);
+
+    // Applying needs the explicit confirmation first.
+    expect((await handleApplySetup(post(owner, `/api/setup/operations/${operationId}/apply`), deps, operationId)).status).toBe(409);
+
+    const confirmed = await handleConfirmSetup(post(owner, `/api/setup/operations/${operationId}/confirm`), deps, operationId);
+    expect(((await bodyOf(confirmed)).operation as { status: string }).status).toBe("confirmed");
+    expect(discord.callsTo("createChannel").length).toBe(before);
+
+    const applied = await handleApplySetup(post(owner, `/api/setup/operations/${operationId}/apply`), deps, operationId);
+    expect(applied.status).toBe(200);
+    const result = await bodyOf(applied);
+    expect((result.summary as { created: number; failed: number }).created).toBe(3);
+    expect((result.summary as { created: number; failed: number }).failed).toBe(0);
+    expect(discord.callsTo("createChannel").length).toBe(before + 3);
+
+    // The security categories now point at the new staff channels.
+    const routes = await bodyOf(await handleListRoutes(get(owner, "/api/notifications/routes"), deps));
+    const byCategory = new Map((routes.routes as { category: string; channelId: string | null; enabled: boolean }[]).map((route) => [route.category, route]));
+    expect(byCategory.get("security.raid_alert")?.channelId).not.toBeNull();
+    expect(byCategory.get("security.raid_alert")?.enabled).toBe(true);
+    expect(byCategory.get("security.captcha")?.channelId).toBeNull();
+
+    // The created channels are staff-only.
+    const created = discord.channels.get(byCategory.get("security.raid_alert")!.channelId!);
+    expect(created?.overwrites.some((overwrite) => overwrite.id === GUILD && overwrite.deny.includes("ViewChannel"))).toBe(true);
+    expect(await countAudit("channel_setup.applied")).toBe(1);
+
+    const fetched = await handleGetSetupOperation(get(owner, `/api/setup/operations/${operationId}`), deps, operationId);
+    expect(((await bodyOf(fetched)).operation as { status: string }).status).toBe("completed");
+  });
+
+  it("refuses a setup that would expose staff notifications", async () => {
+    const owner = await login(OWNER);
+    const response = await handleCreateSetupDraft(
+      post(owner, "/api/setup/operations", {
+        groups: ["SECURITY"],
+        staffRoleIds: [STAFF_ROLE],
+        rolesToCreate: [],
+        items: [{ key: "security-alerts", action: "create", visibility: "public_chat" }],
+      }),
+      deps,
+    );
+    expect(response.status).toBe(400);
+  });
+
+  it("lets only the owner create, rename and re-scope a channel", async () => {
+    const owner = await login(OWNER);
+    const admin = await login(ADMIN);
+    const body = {
+      kind: "text",
+      name: "Server Status",
+      parentId: null,
+      topic: "Status",
+      visibility: "public_readonly",
+      staffRoleIds: [],
+      links: ["minecraft.offline"],
+    };
+    expect((await handleCreateChannel(post(admin, "/api/setup/channels", body), deps)).status).toBe(403);
+
+    const created = await handleCreateChannel(post(owner, "/api/setup/channels", body), deps);
+    expect(created.status).toBe(201);
+    const channelId = ((await bodyOf(created)).channelId as string);
+    expect(discord.channels.get(channelId)?.name).toBe("server-status");
+    // A public channel cannot receive a staff-only category.
+    expect(
+      (
+        await handleCreateChannel(
+          post(owner, "/api/setup/channels", { ...body, name: "leaks", links: ["security.raid_alert"] }),
+          deps,
+        )
+      ).status,
+    ).toBe(400);
+    // A staff-only channel needs a staff role.
+    expect(
+      (
+        await handleCreateChannel(
+          post(owner, "/api/setup/channels", { ...body, name: "staff-room", visibility: "staff_only", staffRoleIds: [] }),
+          deps,
+        )
+      ).status,
+    ).toBe(400);
+
+    const renamed = await handleRenameChannel(
+      req(`/api/setup/channels/${channelId}`, { method: "PATCH", cookie: owner.cookie, csrf: owner.csrf, body: { name: "Status" } }),
+      deps,
+      channelId,
+    );
+    expect(renamed.status).toBe(200);
+    expect(discord.channels.get(channelId)?.name).toBe("status");
+
+    // The channel now carries a non-sensitive route, so it may be restricted.
+    const restricted = await handleSetChannelVisibility(
+      req(`/api/setup/channels/${channelId}/visibility`, {
+        method: "PUT",
+        cookie: owner.cookie,
+        csrf: owner.csrf,
+        body: { visibility: "staff_log", staffRoleIds: [STAFF_ROLE] },
+      }),
+      deps,
+      channelId,
+    );
+    expect(restricted.status).toBe(200);
+    const overwrites = discord.channels.get(channelId)?.overwrites ?? [];
+    expect(overwrites.find((overwrite) => overwrite.id === GUILD)?.deny).toContain("ViewChannel");
+    expect(overwrites.find((overwrite) => overwrite.id === STAFF_ROLE)?.allow).toContain("ViewChannel");
+
+    // A channel of another server cannot be touched.
+    expect(
+      (
+        await handleRenameChannel(
+          req("/api/setup/channels/123456789012345678", { method: "PATCH", cookie: owner.cookie, csrf: owner.csrf, body: { name: "x" } }),
+          deps,
+          "123456789012345678",
+        )
+      ).status,
+    ).toBe(400);
+    expect(await countAudit("channel.created")).toBe(1);
+    expect(await countAudit("channel.renamed")).toBe(1);
+    expect(await countAudit("channel.visibility_changed")).toBe(1);
   });
 });
 

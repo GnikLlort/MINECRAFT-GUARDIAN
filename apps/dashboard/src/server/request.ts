@@ -77,6 +77,24 @@ export function enforceRateLimit(limiter: SlidingWindowRateLimiter, key: string)
   }
 }
 
+/** Rate limiters for authenticated mutations, keyed by session and address. */
+export const mutationRateLimiters = {
+  /** Saving or resetting notification routes: sixty per minute. */
+  notifications: new SlidingWindowRateLimiter(60_000, 60),
+  /** Test notifications: ten per minute, because each one posts to Discord. */
+  notificationTest: new SlidingWindowRateLimiter(60_000, 10),
+  /** Manual delivery retries: twenty per minute. */
+  retry: new SlidingWindowRateLimiter(60_000, 20),
+  /** Setup planning and drafts: thirty per minute. */
+  setup: new SlidingWindowRateLimiter(60_000, 30),
+  /** Applying a setup creates channels and roles on Discord: five per five minutes. */
+  setupApply: new SlidingWindowRateLimiter(5 * 60_000, 5),
+  /** Channel management: thirty per minute. */
+  channels: new SlidingWindowRateLimiter(60_000, 30),
+  /** Minecraft server changes and manual checks: sixty per minute. */
+  minecraft: new SlidingWindowRateLimiter(60_000, 60),
+};
+
 /** Rate limiters for the public auth endpoints. */
 export const authRateLimiters = {
   /** Login starts per address: ten per five minutes. */

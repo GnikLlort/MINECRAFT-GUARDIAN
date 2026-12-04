@@ -89,6 +89,26 @@ The worker writes an encrypted backup every night, and the dashboard can
 create, verify and prune backups on demand; see
 [infrastructure/backups/README.md](infrastructure/backups/README.md).
 
+### Notifications and channels
+
+- **Notifications** (`/notifications`) — choose the channel for each kind of
+  notification, switch one off, send a test, or reset it to the default.
+  Staff-only notifications can only be sent to channels ordinary members
+  cannot read.
+- **Notification history** (`/notifications/history`) — every delivery with
+  its attempts and errors, and a manual retry.
+- **Channels** (`/channels`) — every text channel, who can read it, whether
+  the bot can post in it, and which notifications go there.
+- **Server Setup** (`/setup`, owner only) — creates the channels the
+  notifications need and links them, after a plan you review and confirm.
+  Nothing is created before confirmation and nothing is deleted.
+
+The bot needs the *View Channels*, *Send Messages*, *Embed Links*, *Read
+Message History*, *Manage Channels* and *Manage Roles* permissions. An
+installation that predates these pages only needs the migrations
+(`pnpm db:migrate`) and a restart of the worker, the dashboard and the bot;
+existing settings keep working until a category is configured.
+
 ## Local development
 
 ```sh

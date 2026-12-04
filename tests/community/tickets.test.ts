@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { SettingsRepository, ticketEvents, tickets, type Database } from "@guardian/database";
 import { CommunityConfigSchema, TicketService } from "@guardian/community";
 import { ConflictError, ExternalServiceError, ForbiddenError, NotFoundError, ValidationError, createLogger } from "@guardian/shared";
+import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
 import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
 
@@ -41,7 +42,14 @@ beforeEach(async () => {
     CommunityConfigSchema,
     OWNER,
   );
-  service = new TicketService({ db, discord, settings, logger, guildId: GUILD });
+  service = new TicketService({
+    db,
+    discord,
+    settings,
+    logger,
+    guildId: GUILD,
+    dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
+  });
 });
 
 describe("TicketService.open", () => {

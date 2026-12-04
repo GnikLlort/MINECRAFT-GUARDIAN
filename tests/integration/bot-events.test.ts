@@ -8,9 +8,11 @@ import {
   memberVerification,
   moderationCases,
   raidIncidents,
+  starboardEntries,
   ticketMessages,
   type Database,
 } from "@guardian/database";
+import { CommunityConfigSchema } from "@guardian/community";
 import { bootstrapOwner } from "@guardian/permissions";
 import { createLogger } from "@guardian/shared";
 import { wasKicked } from "../../apps/bot/src/client.js";
@@ -100,6 +102,53 @@ beforeEach(async () => {
   });
   await ctx.authz.assignRole({ discordId: MOD, role: "MODERATOR", assignedBy: OWNER });
   handlers = createEventHandlers(ctx);
+});
+
+describe("star reactions", () => {
+  const reaction = (overrides: Partial<Parameters<EventHandlers["reactionAdd"]>[0]> = {}) => ({
+    messageId: "700000000000000001",
+    channelId: GENERAL,
+    authorId: nextMember(),
+    content: "look at this base",
+    emoji: "⭐",
+    stars: 3,
+    userId: nextMember(),
+    userIsBot: false,
+    ...overrides,
+  });
+
+  it("posts to the starboard once the threshold is reached", async () => {
+    // Disabled by default: nothing is recorded.
+    await handlers.reactionAdd(reaction());
+    expect(await db.select().from(starboardEntries)).toHaveLength(0);
+
+    const configure = (channelId: string | null): Promise<unknown> =>
+      ctx.settings.set("community.config", { starboard: { enabled: true, channelId, threshold: 3, emoji: "⭐" } }, CommunityConfigSchema, OWNER);
+    await configure(null);
+    const event = reaction();
+    await handlers.reactionAdd(event);
+    const rows = await db.select().from(starboardEntries);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.sourceMessageId).toBe(event.messageId);
+    // No channel is configured, so the notification is dropped rather than guessed.
+    expect(discord.messages).toHaveLength(0);
+
+    await configure(GENERAL);
+    await handlers.reactionAdd({ ...event, stars: 4 });
+    expect(discord.messages.filter((entry) => entry.channelId === GENERAL)).toHaveLength(1);
+    // The same message is announced once however often the count changes.
+    await handlers.reactionAdd({ ...event, stars: 5 });
+    expect(discord.messages.filter((entry) => entry.channelId === GENERAL)).toHaveLength(1);
+  });
+
+  it("ignores other emoji, bots and self-stars", async () => {
+    await ctx.settings.set("community.config", { starboard: { enabled: true, channelId: GENERAL, threshold: 1, emoji: "⭐" } }, CommunityConfigSchema, OWNER);
+    await handlers.reactionAdd(reaction({ emoji: "👍" }));
+    await handlers.reactionAdd(reaction({ userIsBot: true }));
+    const author = nextMember();
+    await handlers.reactionAdd(reaction({ authorId: author, userId: author }));
+    expect(await db.select().from(starboardEntries)).toHaveLength(0);
+  });
 });
 
 describe("member joins", () => {
