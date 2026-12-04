@@ -264,10 +264,7 @@ export class MinecraftMonitor {
     const { db, logger } = this.options;
     const now = this.now();
     const servers = await listDueServers(db, now);
-    const due = servers.filter((server) => {
-      if (!server.lastCheckAt) return true;
-      return now.getTime() - server.lastCheckAt.getTime() >= server.pollingIntervalSeconds * 1000;
-    });
+    const due = servers.filter((server) => isDue(server, now));
     const outcomes = await mapWithConcurrency(due, this.options.concurrency ?? 4, async (server) => {
       try {
         return await this.checkServer(server.id);
@@ -547,6 +544,12 @@ export class MinecraftMonitor {
     const cutoff = new Date(this.now().getTime() - retentionDays * 86_400_000);
     return deleteChecksOlderThan(this.options.db, cutoff);
   }
+}
+
+/** True when a server has never been checked or its polling interval has passed. */
+export function isDue(server: Pick<MinecraftServerRow, "lastCheckAt" | "pollingIntervalSeconds">, now = new Date()): boolean {
+  if (!server.lastCheckAt) return true;
+  return now.getTime() - server.lastCheckAt.getTime() >= server.pollingIntervalSeconds * 1000;
 }
 
 /**

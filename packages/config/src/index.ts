@@ -86,6 +86,8 @@ const dashboardSchema = baseSchema.extend({
 });
 
 const workerSchema = baseSchema.extend({
+  /** The worker lifts expired timeouts, bans and roles through the bot token. */
+  DISCORD_TOKEN: z.string().min(30, "DISCORD_TOKEN is required"),
   BACKUP_ENCRYPTION_KEY: z.string().min(1, "BACKUP_ENCRYPTION_KEY is required"),
   BACKUP_DIR: z.string().min(1).default("/var/lib/minecraft-guardian/backups"),
   BACKUP_RETENTION_DAYS: envInt(30, 1, 3650),
@@ -138,6 +140,7 @@ export interface DashboardConfig extends BaseConfig {
 }
 
 export interface WorkerConfig extends BaseConfig {
+  discordToken: string;
   backupEncryptionKey: Buffer;
   backupDir: string;
   backupRetentionDays: number;
@@ -271,6 +274,7 @@ export function loadWorkerConfig(env: EnvSource = process.env): WorkerConfig {
   const raw = parsed.data;
   return {
     ...toBase(raw),
+    discordToken: raw.DISCORD_TOKEN,
     backupEncryptionKey: decodeBackupKey(raw.BACKUP_ENCRYPTION_KEY),
     backupDir: raw.BACKUP_DIR,
     backupRetentionDays: raw.BACKUP_RETENTION_DAYS,

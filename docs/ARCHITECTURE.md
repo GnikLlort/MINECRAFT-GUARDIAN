@@ -159,12 +159,26 @@ applied (manual changes made during lockdown are preserved and reported).
 
 ## 9. Background jobs (pg-boss)
 
-Queues: `minecraft-monitoring`, `notifications`, `verification-cleanup`,
-`moderation-expiration`, `role-expiration`, `giveaway-processing`,
-`event-reminders`, `birthday-reminders`, `ticket-maintenance`,
-`database-backups`, `analytics-aggregation`, `data-retention`, plus a
-`dead-letter` queue. Handlers are idempotent and bounded by queue-level
-concurrency.
+The worker (`apps/worker`) owns nine queues. Recurring queues use the
+`singleton` policy, so two worker processes never run the same pass at once.
+Handlers are idempotent and bounded by queue-level concurrency.
+
+| Queue                   | Schedule (UTC)                 | What it does                                                                     |
+| ----------------------- | ------------------------------ | -------------------------------------------------------------------------------- |
+| `minecraft.dispatch`    | every `MONITOR_DISPATCH_SECONDS` | queues a check for every server that is due                                      |
+| `minecraft.check`       | on demand                      | pings one server, records the check, opens or resolves the incident              |
+| `moderation.expire`     | every 30 s                     | lifts expired timeouts and bans, expires old warnings                            |
+| `security.expire`       | every 30 s                     | releases expired quarantines, expires verification links                         |
+| `notifications.retry`   | every 30 s                     | retries notification deliveries that are still pending                           |
+| `community.expire`      | every 30 s                     | ends due giveaways and polls, removes expired roles, sends scheduled announcements |
+| `maintenance.prune`     | 03:17 daily                    | deletes expired sessions and states and old deliveries, attempts, events, checks |
+| `backup.create`         | 03:40 daily                    | writes, verifies and records an encrypted backup                                 |
+| `backup.prune`          | 04:05 daily                    | deletes backups past `BACKUP_RETENTION_DAYS`                                     |
+
+A per-server `singletonKey` stops a second dispatcher from queueing the same
+server while its previous check is still within the polling interval. The
+schedules are mirrored in `scheduled_jobs`, and the worker publishes its own
+liveness in `system_health`. The audit log is never pruned.
 
 ## 10. Data and retention
 
@@ -174,6 +188,15 @@ soft deletion for users/servers/cases, and an append-only trigger on
 `audit_logs`. Retention policies are configurable: raw checks 90 days, uptime
 aggregates and incidents long-term, verification attempts limited, ticket
 transcripts configurable.
+
+Backups (`packages/backup`, `pnpm backup:*`) are logical dumps of the `public`
+schema taken in one read-only repeatable-read transaction. A file starts with
+the manifest, then holds one chunk per table in foreign-key order, and ends
+with a footer of row counts and SHA-256 digests. Every chunk is compressed and
+encrypted with AES-256-GCM, with the chunk type and sequence number
+authenticated so chunks cannot be reordered or swapped. A restore verifies the
+file, refuses a backup whose schema differs from the live database, and
+replaces every table in a single transaction.
 
 ## 11. Deployment
 

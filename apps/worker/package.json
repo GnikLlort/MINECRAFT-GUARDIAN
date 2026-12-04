@@ -23,7 +23,8 @@
     "@guardian/minecraft": "workspace:*",
     "@guardian/community": "workspace:*",
     "@guardian/notifications": "workspace:*",
-    "@guardian/analytics": "workspace:*"
+    "@guardian/analytics": "workspace:*",
+    "@guardian/backup": "workspace:*"
   },
   "devDependencies": {}
 }
