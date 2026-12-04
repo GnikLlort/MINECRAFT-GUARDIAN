@@ -317,6 +317,9 @@ importers:
       '@guardian/analytics':
         specifier: workspace:*
         version: link:../../packages/analytics
+      '@guardian/backup':
+        specifier: workspace:*
+        version: link:../../packages/backup
       '@guardian/community':
         specifier: workspace:*
         version: link:../../packages/community

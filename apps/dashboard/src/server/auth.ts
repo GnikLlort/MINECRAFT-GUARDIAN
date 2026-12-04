@@ -75,7 +75,13 @@ export function constantTimeEquals(a: string, b: string): boolean {
 export function sanitizeRedirectPath(value: string | null | undefined): string {
   if (typeof value !== "string") return "/";
   const path = value.trim();
-  if (!path.startsWith("/") || path.startsWith("//") || path.startsWith("/\\") || path.includes("\n") || path.includes("\r")) {
+  if (
+    !path.startsWith("/") ||
+    path.startsWith("//") ||
+    path.startsWith("/\\") ||
+    path.includes("\n") ||
+    path.includes("\r")
+  ) {
     return "/";
   }
   return path.slice(0, 512);
@@ -101,7 +107,9 @@ export class AuthService {
   constructor(private readonly options: AuthServiceOptions) {}
 
   /** Starts a login. The caller redirects the browser to `authorizationUrl`. */
-  async beginLogin(input: { redirectPath?: string | null; ipAddress?: string | null } = {}): Promise<{ state: string; authorizationUrl: string }> {
+  async beginLogin(
+    input: { redirectPath?: string | null; ipAddress?: string | null } = {},
+  ): Promise<{ state: string; authorizationUrl: string }> {
     const state = randomBytes(32).toString("base64url");
     await createOAuthState(this.options.db, {
       stateHash: hashToken(state),
@@ -118,10 +126,17 @@ export class AuthService {
    * an invalid or expired state and `ForbiddenError` when the account may not
    * use the dashboard. Every failure is audited.
    */
-  async completeLogin(input: { state: string; code: string; ipAddress?: string | null; userAgent?: string | null }): Promise<LoginResult> {
+  async completeLogin(input: {
+    state: string;
+    code: string;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<LoginResult> {
     const { db, oauth, authz, logger } = this.options;
-    if (typeof input.state !== "string" || input.state.length < 16) throw new UnauthorizedError("Invalid login state");
-    if (typeof input.code !== "string" || input.code.length === 0) throw new ValidationError("Missing authorization code");
+    if (typeof input.state !== "string" || input.state.length < 16)
+      throw new UnauthorizedError("Invalid login state");
+    if (typeof input.code !== "string" || input.code.length === 0)
+      throw new ValidationError("Missing authorization code");
 
     const stateRow = await consumeOAuthState(db, hashToken(input.state));
     if (!stateRow || stateRow.purpose !== "dashboard_login") {
@@ -189,16 +204,155 @@ export class AuthService {
     };
   }
 
+  /**
+   * Starts the OAuth2 step of member verification. The state row is bound to
+   * the verification session, so the callback cannot be pointed at another
+   * member's link. The link token itself is not stored: it stays in the
+   * member's HttpOnly cookie.
+   */
+  async beginMemberVerification(input: {
+    token: string;
+    verificationSessionId: string;
+    ipAddress?: string | null;
+  }): Promise<{ state: string; authorizationUrl: string }> {
+    if (typeof input.token !== "string" || input.token.length < 16)
+      throw new ValidationError("Invalid verification link");
+    const state = randomBytes(32).toString("base64url");
+    await createOAuthState(this.options.db, {
+      stateHash: hashToken(state),
+      purpose: "verification",
+      redirectPath: "/verify",
+      verificationSessionId: input.verificationSessionId,
+      ipAddress: input.ipAddress ?? null,
+      ttlMs: OAUTH_STATE_TTL_MS,
+    });
+    return { state, authorizationUrl: this.options.oauth.getAuthorizationUrl(state) };
+  }
+
+  /**
+   * Finishes the OAuth2 step of member verification and hands the proven
+   * Discord identity to `onIdentity`. `token` is the member's link token (from
+   * the cookie); the handler must check that it belongs to the verification
+   * session named by the state. The access token is revoked at once and is
+   * never persisted.
+   */
+  async completeMemberVerification(input: {
+    state: string;
+    code: string;
+    token: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    onIdentity: (identity: {
+      token: string;
+      verificationSessionId: string;
+      discordUserId: string;
+      ipAddress: string | null;
+      userAgent: string | null;
+    }) => Promise<unknown>;
+  }): Promise<unknown> {
+    const { db, oauth } = this.options;
+    const invalid = new UnauthorizedError("Invalid or expired verification state");
+    if (typeof input.state !== "string" || input.state.length < 16) throw invalid;
+    if (typeof input.code !== "string" || input.code.length === 0)
+      throw new ValidationError("Missing authorization code");
+    if (typeof input.token !== "string" || input.token.length < 16) {
+      await this.audit("verification.oauth", null, "failure", { reason: "missing_link_cookie" });
+      throw invalid;
+    }
+
+    const stateRow = await consumeOAuthState(db, hashToken(input.state));
+    if (!stateRow || stateRow.purpose !== "verification" || !stateRow.verificationSessionId) {
+      await this.audit("verification.oauth", null, "failure", { reason: "invalid_state" });
+      throw invalid;
+    }
+
+    let accessToken: Awaited<ReturnType<DiscordOAuthClient["exchangeCode"]>> | undefined;
+    try {
+      accessToken = await oauth.exchangeCode(input.code);
+      const profile = await oauth.getCurrentUser(accessToken.accessToken);
+      const result = await input.onIdentity({
+        token: input.token,
+        verificationSessionId: stateRow.verificationSessionId,
+        discordUserId: profile.id,
+        ipAddress: input.ipAddress ?? null,
+        userAgent: input.userAgent ?? null,
+      });
+      await this.audit("verification.oauth", profile.id, "success", { stateId: stateRow.id });
+      return result;
+    } catch (error) {
+      await this.audit("verification.oauth", null, "failure", {
+        reason: "oauth_error",
+        stateId: stateRow.id,
+      });
+      throw error;
+    } finally {
+      if (accessToken) await oauth.revokeToken(accessToken.accessToken).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Development-only sign-in that skips Discord OAuth2. It is refused unless
+   * the caller passes `allow` (derived from `AUTH_DEV_BYPASS`) and the process
+   * is not a production build.
+   */
+  async devLogin(input: {
+    discordId: string;
+    allow: boolean;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<LoginResult> {
+    if (!input.allow || process.env.NODE_ENV === "production") {
+      throw new ForbiddenError("The development sign-in bypass is disabled");
+    }
+    if (!/^\d{17,20}$/.test(input.discordId))
+      throw new ValidationError("discordId must be a Discord snowflake");
+    const { db, authz } = this.options;
+    const isOwner = input.discordId === this.options.ownerDiscordId;
+    const permissions = await authz.getEffectivePermissions(input.discordId);
+    if (!isOwner && !permissions.includes(DASHBOARD_VIEW_PERMISSION)) {
+      await this.audit("auth.dev_login", input.discordId, "failure", { reason: "no_dashboard_access" });
+      throw new ForbiddenError("Dashboard access requires a staff role");
+    }
+    const user = await upsertDiscordUser(db, { discordId: input.discordId });
+    const sessionToken = randomBytes(32).toString("base64url");
+    const csrfToken = randomBytes(32).toString("base64url");
+    const session = await createSession(db, {
+      tokenHash: hashToken(sessionToken),
+      userId: user.id,
+      discordId: input.discordId,
+      csrfToken,
+      ipAddress: input.ipAddress ?? null,
+      userAgent: input.userAgent?.slice(0, 500) ?? null,
+      ttlMs: this.options.sessionTtlMs,
+    });
+    await markUserLogin(db, input.discordId);
+    await this.audit("auth.dev_login", input.discordId, "success", { sessionId: session.id, isOwner });
+    return {
+      sessionToken,
+      csrfToken,
+      expiresAt: session.expiresAt,
+      redirectPath: "/",
+      session: { session, user, roles: await authz.getRoles(input.discordId), isOwner, permissions },
+    };
+  }
+
   /** Resolves a session token. Returns null for missing, expired or revoked sessions. */
   async authenticate(sessionToken: string | null | undefined): Promise<AuthenticatedSession | null> {
     if (typeof sessionToken !== "string" || sessionToken.length < 16) return null;
     const { db, authz } = this.options;
-    const session = await findActiveSessionByTokenHash(db, hashToken(sessionToken), this.options.sessionTtlMs);
+    const session = await findActiveSessionByTokenHash(
+      db,
+      hashToken(sessionToken),
+      this.options.sessionTtlMs,
+    );
     if (!session) return null;
     const user = await getUserByDiscordId(db, session.discordId);
     if (!user || user.deletedAt) return null;
     const isOwner = session.discordId === this.options.ownerDiscordId;
-    const [roles, permissions] = await Promise.all([authz.getRoles(session.discordId), authz.getEffectivePermissions(session.discordId)]);
+    const [roles, permissions] = await Promise.all([
+      authz.getRoles(session.discordId),
+      authz.getEffectivePermissions(session.discordId),
+    ]);
     return { session, user, roles, isOwner, permissions };
   }
 
@@ -262,6 +416,8 @@ export class AuthService {
       targetId: discordId ?? undefined,
       result,
       metadata,
-    }).catch((error: unknown) => this.options.logger.error({ err: error, action }, "writing the auth audit event failed"));
+    }).catch((error: unknown) =>
+      this.options.logger.error({ err: error, action }, "writing the auth audit event failed"),
+    );
   }
 }

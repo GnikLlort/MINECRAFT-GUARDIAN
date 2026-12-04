@@ -34,6 +34,20 @@ export async function createOAuthState(db: DbExecutor, input: CreateOAuthStateIn
  * Atomically consumes a state value. The `consumed_at IS NULL` predicate makes
  * the update single-use even when two callbacks race.
  */
+/** Reads an unconsumed, unexpired state without consuming it. */
+export async function findOAuthState(
+  db: DbExecutor,
+  stateHash: string,
+  now = new Date(),
+): Promise<OAuthStateRow | null> {
+  const rows = await db
+    .select()
+    .from(oauthStates)
+    .where(and(eq(oauthStates.stateHash, stateHash), isNull(oauthStates.consumedAt), gt(oauthStates.expiresAt, now)))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
 export async function consumeOAuthState(
   db: DbExecutor,
   stateHash: string,

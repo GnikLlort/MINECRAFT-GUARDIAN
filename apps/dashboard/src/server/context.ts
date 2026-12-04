@@ -1,0 +1,173 @@
+import { EconomyService, EngagementService, GiveawayService, TicketService } from "@guardian/community";
+import { loadDashboardConfig, loadDotEnv, type DashboardConfig } from "@guardian/config";
+import { SettingsRepository, createDatabase, type DatabaseHandle } from "@guardian/database";
+import { DiscordOAuthClient, DiscordRestGateway } from "@guardian/discord";
+import { AnalyticsService } from "@guardian/analytics";
+import { MinecraftMonitor } from "@guardian/minecraft";
+import { AutomodService, ModerationService } from "@guardian/moderation";
+import { NotificationService } from "@guardian/notifications";
+import { AuthorizationService, bootstrapOwner } from "@guardian/permissions";
+import { LockdownService, SecurityConfigService, VerificationService } from "@guardian/security";
+import { createLogger, type DiscordGateway, type Logger } from "@guardian/shared";
+import { AuthService } from "./auth.js";
+
+/** Everything a Route Handler or a Server Component may need. */
+export interface Services {
+  config: DashboardConfig;
+  logger: Logger;
+  database: DatabaseHandle;
+  discord: DiscordGateway;
+  oauth: DiscordOAuthClient;
+  auth: AuthService;
+  authz: AuthorizationService;
+  settings: SettingsRepository;
+  notifications: NotificationService;
+  security: SecurityConfigService;
+  verification: VerificationService;
+  lockdown: LockdownService;
+  moderation: ModerationService;
+  automod: AutomodService;
+  monitor: MinecraftMonitor;
+  tickets: TicketService;
+  economy: EconomyService;
+  engagement: EngagementService;
+  giveaways: GiveawayService;
+  analytics: AnalyticsService;
+}
+
+export interface ServicesOptions {
+  config: DashboardConfig;
+  logger?: Logger;
+  /** Injected in tests. A handle is opened from `config.databaseUrl` otherwise. */
+  database?: DatabaseHandle;
+  discord?: DiscordGateway;
+  oauth?: DiscordOAuthClient;
+  /** Bot user ID; automated moderation cases are attributed to it. */
+  botUserId?: string;
+  /** Injected in tests; the Turnstile siteverify call otherwise. */
+  turnstileFetch?: typeof fetch;
+}
+
+/**
+ * Wires the services. Every Discord action goes through the gateway port, so
+ * the dashboard and the bot behave identically and tests can use a fake.
+ */
+export function createServices(options: ServicesOptions): Services {
+  const { config } = options;
+  const logger = options.logger ?? createLogger({ service: "dashboard", level: config.logLevel });
+  const database =
+    options.database ??
+    createDatabase({ connectionString: config.databaseUrl, max: 10, applicationName: "guardian-dashboard" });
+  const db = database.db;
+  const discord =
+    options.discord ??
+    new DiscordRestGateway({ token: config.discordToken, guildId: config.discordGuildId, logger });
+  const oauth =
+    options.oauth ??
+    new DiscordOAuthClient({
+      clientId: config.discordClientId,
+      clientSecret: config.discordClientSecret,
+      redirectUri: `${config.appUrl}/api/auth/callback`,
+    });
+  const settings = new SettingsRepository(db);
+  const authz = new AuthorizationService(db, config.ownerDiscordId);
+  const notifications = new NotificationService(db, discord, logger);
+  const security = new SecurityConfigService(settings, db);
+  const verification = new VerificationService({
+    db,
+    discord,
+    settings,
+    notifications,
+    logger,
+    ownerDiscordId: config.ownerDiscordId,
+    publicBaseUrl: config.appUrl,
+    turnstileSecretKey: config.turnstileSecretKey,
+    expectedHostname: config.appHostname,
+    fetchImpl: options.turnstileFetch,
+  });
+  const lockdown = new LockdownService(db, discord, logger);
+  const moderation = new ModerationService({
+    db,
+    discord,
+    settings,
+    notifications,
+    authz,
+    logger,
+    ownerDiscordId: config.ownerDiscordId,
+    guildId: config.discordGuildId,
+  });
+  const automod = new AutomodService(
+    db,
+    discord,
+    moderation,
+    logger,
+    config.ownerDiscordId,
+    config.discordGuildId,
+    async (discordId) => (await authz.getHighestRank(discordId)) > 0,
+    options.botUserId ?? "",
+  );
+  const monitor = new MinecraftMonitor({ db, notifications, logger });
+  const tickets = new TicketService({ db, discord, settings, logger, guildId: config.discordGuildId });
+  const economy = new EconomyService({ db, discord, settings, logger, guildId: config.discordGuildId });
+  const engagement = new EngagementService({ db, discord, settings, logger, guildId: config.discordGuildId });
+  const giveaways = new GiveawayService({ db, discord, settings, logger, guildId: config.discordGuildId });
+  const analytics = new AnalyticsService(db);
+  const auth = new AuthService({
+    db,
+    oauth,
+    authz,
+    logger,
+    guildId: config.discordGuildId,
+    ownerDiscordId: config.ownerDiscordId,
+    sessionTtlMs: config.sessionTtlHours * 3_600_000,
+  });
+
+  return {
+    config,
+    logger,
+    database,
+    discord,
+    oauth,
+    auth,
+    authz,
+    settings,
+    notifications,
+    security,
+    verification,
+    lockdown,
+    moderation,
+    automod,
+    monitor,
+    tickets,
+    economy,
+    engagement,
+    giveaways,
+    analytics,
+  };
+}
+
+let singleton: Promise<Services> | null = null;
+
+/**
+ * Process-wide services for the Next.js runtime. The owner bootstrap runs
+ * once before the first request is served.
+ */
+export function getServices(): Promise<Services> {
+  if (!singleton) {
+    singleton = (async () => {
+      loadDotEnv();
+      const services = createServices({ config: loadDashboardConfig() });
+      await bootstrapOwner(
+        services.database.db,
+        { ownerDiscordId: services.config.ownerDiscordId, discordGuildId: services.config.discordGuildId },
+        { actor: "system", logger: services.logger },
+      );
+      return services;
+    })().catch((error: unknown) => {
+      // A failed start must not be cached: the next request retries.
+      singleton = null;
+      throw error;
+    });
+  }
+  return singleton;
+}

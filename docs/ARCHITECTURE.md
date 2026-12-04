@@ -122,7 +122,12 @@ matter which application triggers it, and unit tests inject an in-memory fake.
 - Dashboard access requires guild membership **and** at least one application
   role (or the owner identity).
 - Sessions expire (default 7 days, sliding), can be revoked individually or in
-  bulk, and are invalidated on ownership change.
+  bulk, and are invalidated on ownership change and when a role is revoked.
+- Mutations require the CSRF token (`mg_csrf` cookie echoed in the
+  `x-csrf-token` header, compared with the value stored on the session) and an
+  `Origin` header equal to `APP_URL`.
+- `AUTH_DEV_BYPASS` adds a sign-in form that skips Discord for local work. It
+  is refused in production by the configuration loader and by the service.
 
 ## 6. Verification pipeline
 
@@ -134,6 +139,11 @@ server-side Siteverify with an idempotency key, hostname/action/cdata checks,
 freshness check and replay protection → risk re-assessment → grant the
 Verified role, or quarantine / staff review according to policy. If Cloudflare
 is unavailable the member stays restricted and the UI offers a retry.
+
+The link in the direct message points at `/verify/<token>`, which exchanges the
+token for an HttpOnly `mg_verify` cookie and redirects to `/verify`. Later
+steps read only the cookie, so a page that merely knows the URL cannot submit
+a CAPTCHA for the member.
 
 ## 7. Anti-raid and lockdown
 
@@ -203,7 +213,61 @@ Gateway events are normalised before they reach the domain code
 The raid and spam windows live in the bot process. A restart clears them,
 which is safe because the durable record is the incident row.
 
-## 10. Background jobs (pg-boss)
+## 10. Web dashboard
+
+`apps/dashboard` is a Next.js 16 App Router application with two audiences:
+
+- **Staff** — server-rendered pages (`/`, `/moderation`, `/security`,
+  `/minecraft`, `/community`, `/admin`) behind a session, plus a JSON API
+  under `/api/*`.
+- **Members** — the public verification page (`/verify`), which never needs a
+  dashboard session.
+
+**Layering.** `src/server/context.ts` builds the same services the bot uses
+(`AuthService`, `AuthorizationService`, `ModerationService`,
+`VerificationService`, `LockdownService`, `MinecraftMonitor`, the community
+services and `AnalyticsService`) on top of the Discord REST adapter and the
+OAuth2 client. The handlers in `src/server/routes/*.ts` are plain functions
+over `Request`/`Response`; the files in `src/app/api/**/route.ts` only adapt
+them to Next.js. The handlers therefore run unchanged in tests against a real
+database and a fake Discord gateway.
+
+**Authorization.** Every handler calls `guard()`, which authenticates the
+session cookie, requires `dashboard.view`, checks the permission the action
+needs and, for mutations, the `Origin` header and the CSRF token. The mapping
+that matters:
+
+| Action | Permission |
+|---|---|
+| warn | `moderation.warn` |
+| timeout, untimeout | `moderation.timeout` |
+| kick | `moderation.kick` |
+| ban, unban | `moderation.ban` |
+| verification settings | `verification.manage` |
+| raid settings | `raid.manage` |
+| quarantine release, member review | `security.quarantine`, `verification.manage` |
+| other security settings | `security.manage` |
+| lockdown | `security.lockdown`, then owner-only |
+| role assignment, permission overrides | `administrators.manage` (owner only) |
+| backups | `backups.manage` |
+
+Revoking a role also revokes that account's sessions. A restore is not
+exposed over HTTP; it stays a console operation.
+
+**Sessions and CSRF.** `mg_session` is HttpOnly, `SameSite=Lax` and `Secure` in
+production, and only its hash is stored. `mg_csrf` is readable by the
+dashboard's own scripts; the single `ActionButton` component sends it as
+`x-csrf-token`. Login and the OAuth callback are rate-limited per client
+address, which requires `TRUST_PROXY_HOPS` to match the number of proxies in
+front of the application.
+
+**Build.** The dashboard is built with `next build --webpack` and
+`experimental.extensionAlias`, because the workspace packages import their
+TypeScript sources through `./file.js` specifiers, which Turbopack does not
+remap. `pg`, `pino` and `discord.js` stay server-external and the output is
+`standalone`.
+
+## 11. Background jobs (pg-boss)
 
 The worker (`apps/worker`) owns nine queues. Recurring queues use the
 `singleton` policy, so two worker processes never run the same pass at once.
@@ -226,7 +290,7 @@ server while its previous check is still within the polling interval. The
 schedules are mirrored in `scheduled_jobs`, and the worker publishes its own
 liveness in `system_health`. The audit log is never pruned.
 
-## 11. Data and retention
+## 12. Data and retention
 
 UUID primary keys, Discord snowflakes as `text`, `timestamptz` in UTC, foreign
 keys, indexes on query paths, partial unique indexes for "one active" rows,
@@ -244,9 +308,13 @@ authenticated so chunks cannot be reordered or swapped. A restore verifies the
 file, refuses a backup whose schema differs from the live database, and
 replaces every table in a single transaction.
 
-## 12. Deployment
+## 13. Deployment
 
 Docker Compose: `postgres`, `migrate` (one-shot), `bot`, `worker`, `dashboard`,
 `caddy`. Only ports 80/443 are published. PostgreSQL is reachable only on the
 internal network. Health checks and `restart: unless-stopped` are configured
 for every long-running service.
+
+The dashboard image runs the standalone Next.js server built by
+`pnpm --filter @guardian/dashboard build`; the bot and the worker run their
+TypeScript entry points with `tsx`.

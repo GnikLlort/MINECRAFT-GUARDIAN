@@ -71,6 +71,10 @@ const botSchema = baseSchema.extend({
 const dashboardSchema = baseSchema.extend({
   DISCORD_CLIENT_ID: snowflake("DISCORD_CLIENT_ID"),
   DISCORD_CLIENT_SECRET: z.string().min(20, "DISCORD_CLIENT_SECRET is required"),
+  DISCORD_TOKEN: z.string().min(30, "DISCORD_TOKEN is required"),
+  BACKUP_ENCRYPTION_KEY: z.string().min(1, "BACKUP_ENCRYPTION_KEY is required"),
+  BACKUP_DIR: z.string().min(1).default("/var/lib/minecraft-guardian/backups"),
+  BACKUP_RETENTION_DAYS: envInt(30, 1, 3650),
   SESSION_SECRET: z.string().min(32, "SESSION_SECRET must be at least 32 characters"),
   SESSION_TTL_HOURS: envInt(168, 1, 24 * 90),
   TURNSTILE_SITE_KEY: z.string().min(10, "TURNSTILE_SITE_KEY is required"),
@@ -130,6 +134,11 @@ export interface BotConfig extends BaseConfig {
 export interface DashboardConfig extends BaseConfig {
   discordClientId: string;
   discordClientSecret: string;
+  /** Bot token; the dashboard performs Discord actions through the REST adapter. */
+  discordToken: string;
+  backupEncryptionKey: Buffer;
+  backupDir: string;
+  backupRetentionDays: number;
   sessionSecret: string;
   sessionTtlHours: number;
   turnstileSiteKey: string;
@@ -167,7 +176,9 @@ export function loadDotEnv(cwd: string = process.cwd()): void {
   if (dotEnvLoaded) return;
   dotEnvLoaded = true;
   for (const candidate of [resolve(cwd, ".env"), resolve(cwd, "../../.env")]) {
-    if (existsSync(candidate)) {
+    // The ignore comment keeps the Next.js bundler from tracing the whole
+    // project because of a runtime check; it is a plain comment elsewhere.
+    if (existsSync(/*turbopackIgnore: true*/ candidate)) {
       loadDotenv({ path: candidate, override: false, quiet: true });
       return;
     }
@@ -258,6 +269,10 @@ export function loadDashboardConfig(env: EnvSource = process.env): DashboardConf
     ...toBase(raw),
     discordClientId: raw.DISCORD_CLIENT_ID,
     discordClientSecret: raw.DISCORD_CLIENT_SECRET,
+    discordToken: raw.DISCORD_TOKEN,
+    backupEncryptionKey: decodeBackupKey(raw.BACKUP_ENCRYPTION_KEY),
+    backupDir: raw.BACKUP_DIR,
+    backupRetentionDays: raw.BACKUP_RETENTION_DAYS,
     sessionSecret: raw.SESSION_SECRET,
     sessionTtlHours: raw.SESSION_TTL_HOURS,
     turnstileSiteKey: raw.TURNSTILE_SITE_KEY,

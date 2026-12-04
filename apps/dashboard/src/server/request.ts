@@ -70,7 +70,10 @@ export function getClientIp(request: RequestLike, trustProxyHops: number): strin
 export function enforceRateLimit(limiter: SlidingWindowRateLimiter, key: string): void {
   const result = limiter.consume(key);
   if (!result.allowed) {
-    throw new RateLimitError(Math.max(1, Math.ceil((result.resetAt - Date.now()) / 1000)), "Too many requests");
+    throw new RateLimitError(
+      Math.max(1, Math.ceil((result.resetAt - Date.now()) / 1000)),
+      "Too many requests",
+    );
   }
 }
 
