@@ -64,7 +64,7 @@ infrastructure/
   backups/      backup storage + helper scripts
 docs/           guides
 tests/          unit, integration, security, minecraft, community, deployment
-scripts/        owner / backup / migrate / bootstrap CLIs (server console only)
+scripts/        owner / backup / migrate / bootstrap / commands:register CLIs (server console only)
 ```
 
 Dependency direction is strictly acyclic:
@@ -89,7 +89,7 @@ matter which application triggers it, and unit tests inject an in-memory fake.
 |---|---|
 | Browser → Dashboard | Every Route Handler and Server Component treats input as untrusted. Session cookie (HttpOnly, SameSite=Lax, Secure in production) is validated server-side on each request; CSRF token + Origin check on every mutation; Zod validation; rate limiting; server-side authorization through the central permission service. |
 | Dashboard → Discord | Bot token stays server-side. The dashboard performs Discord actions through the REST adapter after authorization. |
-| Bot → Discord | discord.js handles rate limits and reconnects. Application permissions are enforced before any Discord action; Discord's own hierarchy and permissions still apply and are checked. |
+| Bot → Discord | discord.js handles the gateway, rate limits and reconnects; every Discord mutation goes through the REST adapter. Application permissions are enforced before any Discord action; Discord's own hierarchy and permissions still apply and are checked. |
 | Worker → PostgreSQL | Jobs are idempotent, use unique de-duplication keys and guarded state transitions. |
 | Owner identity | `OWNER_DISCORD_ID` is compared to the authenticated OAuth2 user ID only. It cannot be changed from the dashboard, a Discord command or an HTTP endpoint. |
 
@@ -157,7 +157,53 @@ applied (manual changes made during lockdown are preserved and reported).
   worker health from server health. A crashed worker never marks servers
   offline.
 
-## 9. Background jobs (pg-boss)
+## 9. Discord bot
+
+`apps/bot` keeps a discord.js gateway connection for events and interactions
+and uses the REST adapter for every action. Commands are declared once
+(`apps/bot/src/commands`): the name, description and options sent to Discord,
+the required application permission, a Zod schema for the option values and
+the handler are defined together, so they cannot drift apart.
+
+- `CommandRouter` checks the permission through `AuthorizationService` before
+  it parses options or calls a service, and answers ephemerally unless a
+  command opts in to a public reply. Application errors are shown; anything
+  else becomes a generic message and a log entry.
+- The interaction is deferred before the handler runs, so a slow command
+  (a server ping, a bulk delete) cannot hit Discord's three-second limit.
+- `default_member_permissions` is not set: the application role model decides
+  who may run a command, and hiding commands from staff who hold the
+  application permission but not the Discord one would be misleading.
+- Lockdown is owner-only even for roles that hold `security.lockdown`, because
+  it rewrites channel permissions for the whole server.
+
+Commands: `/help`, `/status`, `/mod` (warn, timeout, untimeout, kick, ban,
+unban, purge, slowmode, case, cases, case-reason, case-delete, warnings,
+warning-remove, appeals, appeal-review), `/security` (lockdown, raid,
+quarantine, release, review), `/mc` (list, status, check, add, remove),
+`/ticket` (open, claim, close, list), `/giveaway` (start, enter, list, end,
+cancel), `/economy` (balance, daily, weekly, transfer, shop, buy, adjust) and
+`/level` (rank, leaderboard). `pnpm commands:register` publishes them.
+
+Gateway events are normalised before they reach the domain code
+(`apps/bot/src/events.ts`):
+
+- `GuildMemberAdd` → raid detector, then the verification pipeline. The
+  detector result is passed along as `joinedDuringJoinFlood`.
+- `MessageCreate` → spam analyser and automod (only with the privileged
+  message content intent), then the ticket transcript, then levelling XP. A
+  deleted message earns nothing.
+- `GuildMemberRemove` → the audit log decides whether it was a kick or a
+  voluntary leave; `GuildBanAdd` → ban. All three feed the raid detector.
+- A non-empty detector result extends one open `raid_incidents` row per type,
+  alerts at most once per cooldown, and activates lockdown automatically when
+  `autoLockdown` is on and the lockdown threshold is reached. Raid bookkeeping
+  never blocks the primary handler.
+
+The raid and spam windows live in the bot process. A restart clears them,
+which is safe because the durable record is the incident row.
+
+## 10. Background jobs (pg-boss)
 
 The worker (`apps/worker`) owns nine queues. Recurring queues use the
 `singleton` policy, so two worker processes never run the same pass at once.
@@ -180,7 +226,7 @@ server while its previous check is still within the polling interval. The
 schedules are mirrored in `scheduled_jobs`, and the worker publishes its own
 liveness in `system_health`. The audit log is never pruned.
 
-## 10. Data and retention
+## 11. Data and retention
 
 UUID primary keys, Discord snowflakes as `text`, `timestamptz` in UTC, foreign
 keys, indexes on query paths, partial unique indexes for "one active" rows,
@@ -198,7 +244,7 @@ authenticated so chunks cannot be reordered or swapped. A restore verifies the
 file, refuses a backup whose schema differs from the live database, and
 replaces every table in a single transaction.
 
-## 11. Deployment
+## 12. Deployment
 
 Docker Compose: `postgres`, `migrate` (one-shot), `bot`, `worker`, `dashboard`,
 `caddy`. Only ports 80/443 are published. PostgreSQL is reachable only on the

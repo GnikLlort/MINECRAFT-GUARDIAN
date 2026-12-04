@@ -8,6 +8,7 @@ import {
   getActivePunishment,
   getAppealById,
   getCaseById,
+  getCaseByNumber,
   getOpenAppealForCase,
   listActiveWarnings,
   listAppeals,
@@ -564,6 +565,13 @@ export class ModerationService {
     const moderationCase = await getCaseById(this.options.db, caseId);
     if (!moderationCase || moderationCase.deletedAt) throw new NotFoundError("Case not found");
     return { moderationCase, evidence: await listEvidence(this.options.db, caseId) };
+  }
+
+  /** Looks a case up by the number shown to staff. */
+  async getCaseByNumber(caseNumber: number): Promise<{ moderationCase: ModerationCaseRow; evidence: Awaited<ReturnType<typeof listEvidence>> }> {
+    const moderationCase = await getCaseByNumber(this.options.db, caseNumber);
+    if (!moderationCase || moderationCase.deletedAt) throw new NotFoundError("Case not found");
+    return { moderationCase, evidence: await listEvidence(this.options.db, moderationCase.id) };
   }
 
   listCases(filters: Parameters<typeof listCases>[1]) {
