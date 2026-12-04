@@ -17,14 +17,34 @@ specification. Versions are pinned in `pnpm-lock.yaml`.
 | drizzle-kit | 0.31.11 | Matching stable migration tool. |
 | pg | 8.23.1 | node-postgres driver used by Drizzle and pg-boss. |
 | pg-boss | 12.40.1 | Current stable; requires Node ≥ 22.12 and PostgreSQL ≥ 13. |
-| PostgreSQL | 18 (containers) | Current stable major; 17 also supported. |
+| PostgreSQL | 18 (development and tests) | Current stable major; 16, 17 and 18 are supported in production. |
 | Zod | 4.6.7 | Current stable v4. |
 | Pino | 10.4.0 | Structured JSON logging. |
 | Vitest | 5.1.2 | Current stable; Node 22.12 / 24. |
 | tsx | 4.23.15 | Runs the TypeScript sources of bot/worker/scripts without a build step. |
 | Caddy | 2-alpine | Automatic HTTPS, reverse proxy. |
 
-## 2. Decisions that deviate from the obvious choice (and why)
+## 2. Deployment baseline
+
+The multi-tenant deployment target is a native Ubuntu 24.04 LTS VPS: Node.js
+24 LTS, pnpm 12.26, PostgreSQL 16+, systemd and a reverse proxy
+([docs/DEPLOYMENT.md](DEPLOYMENT.md)). Docker is optional; the Compose files
+remain for development and for operators who prefer them, and nothing in the
+application requires a container runtime.
+
+Requirements that come from the tenancy work:
+
+| Requirement              | Why                                                                                          |
+| ------------------------ | -------------------------------------------------------------------------------------------- |
+| PostgreSQL ≥ 16          | `gen_random_uuid()`, row-level security policies, `ON CONFLICT` and partial indexes.          |
+| Node.js 24 LTS           | `AsyncLocalStorage` request scoping, `node:test`-free test runner, Next.js 16.                |
+| Role is database owner   | The application connects as the owner so RLS does not apply to it; repository scoping is the primary control. RLS protects every other connection. |
+| `TRUST_PROXY_HOPS` matches the proxy chain | Rate limiting and audit rows key on the client address.                     |
+
+Java Minecraft servers only: Bedrock is not supported, and the install flow
+does not ask for permissions that would be used for it.
+
+## 3. Decisions that deviate from the obvious choice (and why)
 
 ### 2.1 TypeScript 7 and no ESLint
 
@@ -60,7 +80,7 @@ it does not implement NetherNet. The status clients are therefore implemented
 in `packages/minecraft` and tested against protocol-level mock servers
 (`tests/minecraft`).
 
-## 3. Discord API
+## 4. Discord API
 
 - discord.js 14.28.1 targets REST API v10 and the current Gateway.
 - **Gateway intents** (only what is required):
@@ -82,7 +102,7 @@ in `packages/minecraft` and tested against protocol-level mock servers
 - `MESSAGE_CONTENT`, `GUILD_MEMBERS` must be enabled in the Developer Portal
   (see `docs/DISCORD_SETUP.md`).
 
-## 4. Minecraft protocol compatibility
+## 5. Minecraft protocol compatibility
 
 ### 4.1 Java Edition — supported
 
@@ -145,7 +165,7 @@ pong, recovery after outage and worker failure. No public Minecraft server was
 reachable from the build sandbox, so **no live-server validation was
 performed**; this is stated in the final report as well.
 
-## 5. Database and migrations
+## 6. Database and migrations
 
 - Drizzle ORM 0.45.4 with `drizzle-kit generate` producing versioned SQL
   migrations under `packages/database/drizzle`. Migrations are applied by
@@ -156,7 +176,7 @@ performed**; this is stated in the final report as well.
 - Verified against PostgreSQL 18.7 (embedded instance used by the integration
   suite). PostgreSQL 17 is supported by the same migrations.
 
-## 6. Container images
+## 7. Container images
 
 - `node:24-alpine` for the app image (bot, worker, migration job) and the
   dashboard image; `postgres:18-alpine` for the database; `caddy:2-alpine` for
@@ -172,7 +192,7 @@ performed**; this is stated in the final report as well.
   point started from the resulting trees, and a production dashboard build
   whose standalone server was probed over HTTP.
 
-## 7. Security advisories and maintenance status
+## 8. Security advisories and maintenance status
 
 - pnpm's supply-chain policy is enabled (minimum release age); only two
   explicitly reviewed packages are excluded from it.
@@ -183,9 +203,10 @@ performed**; this is stated in the final report as well.
   and by the dead-letter queue.
 - Drizzle ORM v1.0 was not adopted because it is still pre-release.
 
-## 8. Local verification environment
+## 9. Local verification environment
 
 The build sandbox provides Node.js 22.22.3, not Node.js 24, and has no Docker.
-The code targets Node 24 in containers and uses no API newer than Node 22.
-All tests, type-checks and the production dashboard build were executed on
-Node 22 against PostgreSQL 18.7.
+The code targets Node 24 in production and uses no API newer than Node 22.
+All tests, type-checks and the production dashboard build — including the
+multi-tenant suite (190 unit, 333 integration) — were executed on Node 22
+against PostgreSQL 18.7.

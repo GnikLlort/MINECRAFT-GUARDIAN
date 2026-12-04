@@ -1,14 +1,14 @@
 import Link from "next/link";
 import { SetupWizard, type SetupPlanView, type Visibility } from "@/components/SetupWizard";
 import { PageHeader } from "@/components/ui";
-import { requirePageSession } from "@/server/page";
+import { requirePageSession, isTenantOwner } from "@/server/page";
 import { VISIBILITY_LABELS } from "@guardian/notifications";
 
 export const dynamic = "force-dynamic";
 
 export default async function SetupPage() {
   const { services, session } = await requirePageSession("/setup");
-  if (!session.isOwner) {
+  if (!isTenantOwner(session)) {
     return (
       <>
         <PageHeader title="Set Up My Discord Server" />

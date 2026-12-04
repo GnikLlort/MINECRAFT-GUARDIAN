@@ -1,12 +1,12 @@
 import { EconomyService, EngagementService, GiveawayService, TicketService } from "@guardian/community";
-import {
-  SettingsRepository,
-  type Database,
-  type MinecraftServerRow,
-} from "@guardian/database";
+import { SettingsRepository, type Database, type MinecraftServerRow } from "@guardian/database";
 import { MinecraftMonitor } from "@guardian/minecraft";
 import { AutomodService, ModerationService } from "@guardian/moderation";
-import { NotificationRouter, NotificationService, type NotificationDispatcher } from "@guardian/notifications";
+import {
+  NotificationRouter,
+  NotificationService,
+  type NotificationDispatcher,
+} from "@guardian/notifications";
 import { AuthorizationService } from "@guardian/permissions";
 import {
   LockdownService,
@@ -97,6 +97,7 @@ export async function createBotContext(options: BotContextOptions): Promise<BotC
     dispatcher,
     logger,
     ownerDiscordId,
+    isOwner: (discordId) => authz.isTenantOwner(discordId),
     publicBaseUrl: options.publicBaseUrl,
     turnstileSecretKey: options.turnstileSecretKey,
     expectedHostname: options.expectedHostname,
@@ -117,7 +118,7 @@ export async function createBotContext(options: BotContextOptions): Promise<BotC
     discord,
     moderation,
     logger,
-    ownerDiscordId,
+    (discordId) => authz.isTenantOwner(discordId),
     guildId,
     async (discordId) => (await authz.getHighestRank(discordId)) > 0,
     options.botUserId,

@@ -19,12 +19,11 @@ import {
   type OptionValues,
   type ReplyPayload,
 } from "./commands/index.js";
-import type { BotContext } from "./context.js";
+import type { BotRuntime } from "./runtime.js";
 import { toDiscordPayloads } from "./definitions.js";
-import type { EventHandlers } from "./events.js";
 import { wasKicked } from "./audit.js";
 import type { CachedMessage } from "./events.js";
-import type { CommandInvocation, CommandRouter } from "./router.js";
+import type { CommandInvocation } from "./router.js";
 
 export { wasKicked } from "./audit.js";
 
@@ -121,11 +120,11 @@ export function toInvocation(
 
 export function attachHandlers(
   client: Client,
-  deps: { ctx: BotContext; router: CommandRouter; handlers: EventHandlers },
+  deps: { runtime: BotRuntime },
 ): void {
-  const { ctx } = deps;
+  const { runtime } = deps;
   const onFailure = (event: string) => (error: unknown) =>
-    ctx.logger.error({ err: error, event }, "gateway event failed");
+    runtime.logger.error({ err: error, event }, "gateway event failed");
   // A deleted message cannot be fetched any more, so the bot remembers the
   // messages it has seen. Only the most recent ones are kept.
   const recent = new Map<string, CachedMessage>();
@@ -146,115 +145,138 @@ export function attachHandlers(
         .catch(onFailure("interaction"));
       return;
     }
-    void deps.router.handle(invocation).catch(onFailure("interaction"));
+    void runtime
+      .handle(invocation.guildId, async (tenantRuntime) => {
+        await tenantRuntime.router.handle(invocation);
+      })
+      .catch(onFailure("interaction"));
   });
 
   client.on(Events.GuildMemberAdd, (member) => {
-    if (member.guild.id !== ctx.guildId) return;
-    void deps.handlers
-      .memberJoin({
-        userId: member.id,
-        username: member.user.username,
-        globalName: member.user.globalName,
-        avatarUrl: member.user.displayAvatarURL(),
-        hasCustomAvatar: member.user.avatar !== null,
-        accountCreatedAt: member.user.createdAt,
-        joinedAt: member.joinedAt ?? new Date(),
-        isBot: member.user.bot,
+    void runtime
+      .handle(member.guild.id, async (tenantRuntime) => {
+        await tenantRuntime.handlers.memberJoin({
+          userId: member.id,
+          username: member.user.username,
+          globalName: member.user.globalName,
+          avatarUrl: member.user.displayAvatarURL(),
+          hasCustomAvatar: member.user.avatar !== null,
+          accountCreatedAt: member.user.createdAt,
+          joinedAt: member.joinedAt ?? new Date(),
+          isBot: member.user.bot,
+        });
       })
       .catch(onFailure("guildMemberAdd"));
   });
 
   client.on(Events.MessageCreate, (message) => {
-    if (!message.inGuild() || message.guildId !== ctx.guildId) return;
+    if (!message.inGuild()) return;
     remember(message.id, {
       authorId: message.author.id,
       content: message.content,
       attachmentNames: [...message.attachments.values()].map((attachment) => attachment.name),
     });
-    void deps.handlers
-      .message({
-        messageId: message.id,
-        channelId: message.channelId,
-        authorId: message.author.id,
-        authorIsBot: message.author.bot,
-        content: message.content,
-        attachments: [...message.attachments.values()].map((attachment) => ({
-          name: attachment.name,
-          url: attachment.url,
-        })),
-        roleIds: message.member ? [...message.member.roles.cache.keys()] : [],
+    void runtime
+      .handle(message.guildId, async (tenantRuntime) => {
+        await tenantRuntime.handlers.message({
+          messageId: message.id,
+          channelId: message.channelId,
+          authorId: message.author.id,
+          authorIsBot: message.author.bot,
+          content: message.content,
+          attachments: [...message.attachments.values()].map((attachment) => ({
+            name: attachment.name,
+            url: attachment.url,
+          })),
+          roleIds: message.member ? [...message.member.roles.cache.keys()] : [],
+        });
       })
       .catch(onFailure("messageCreate"));
   });
 
   client.on(Events.MessageDelete, (message) => {
-    if (!message.inGuild() || message.guildId !== ctx.guildId) return;
+    if (!message.inGuild()) return;
     const cached = recent.get(message.id) ?? null;
     recent.delete(message.id);
-    void deps.handlers.messageDelete({ messageId: message.id, channelId: message.channelId, cached }).catch(onFailure("messageDelete"));
+    void runtime
+      .handle(message.guildId, async (tenantRuntime) => {
+        await tenantRuntime.handlers.messageDelete({ messageId: message.id, channelId: message.channelId, cached });
+      })
+      .catch(onFailure("messageDelete"));
   });
 
   client.on(Events.MessageBulkDelete, (messages, channel) => {
-    if (!channel.guildId || channel.guildId !== ctx.guildId) return;
+    if (!channel.guildId) return;
     const ids = [...messages.keys()];
     for (const id of ids) recent.delete(id);
-    void deps.handlers.messageBulkDelete({ channelId: channel.id, messageIds: ids }).catch(onFailure("messageBulkDelete"));
+    void runtime
+      .handle(channel.guildId, async (tenantRuntime) => {
+        await tenantRuntime.handlers.messageBulkDelete({ channelId: channel.id, messageIds: ids });
+      })
+      .catch(onFailure("messageBulkDelete"));
   });
 
   client.on(Events.MessageUpdate, (_previous, message) => {
-    if (!message.inGuild() || message.guildId !== ctx.guildId) return;
+    if (!message.inGuild()) return;
     const cached = recent.get(message.id) ?? null;
     remember(message.id, {
       authorId: message.author.id,
       content: message.content,
       attachmentNames: [...message.attachments.values()].map((attachment) => attachment.name),
     });
-    void deps.handlers
-      .messageUpdate({
-        messageId: message.id,
-        channelId: message.channelId,
-        authorId: message.author.id,
-        content: message.content,
-        previousContent: cached?.content ?? null,
+    void runtime
+      .handle(message.guildId, async (tenantRuntime) => {
+        await tenantRuntime.handlers.messageUpdate({
+          messageId: message.id,
+          channelId: message.channelId,
+          authorId: message.author.id,
+          content: message.content,
+          previousContent: cached?.content ?? null,
+        });
       })
       .catch(onFailure("messageUpdate"));
   });
 
   client.on(Events.MessageReactionAdd, (reaction, user) => {
-    if (reaction.message.guildId !== ctx.guildId) return;
-    void (async () => {
-      const full = reaction.partial ? await reaction.fetch() : reaction;
-      const message = full.message.partial ? await full.message.fetch() : full.message;
-      if (message.author === null || message.author.bot) return;
-      await deps.handlers.reactionAdd({
-        messageId: message.id,
-        channelId: message.channelId,
-        authorId: message.author.id,
-        content: message.content,
-        emoji: full.emoji.toString(),
-        stars: full.count,
-        userId: user.id,
-        userIsBot: user.bot,
-      });
-    })().catch(onFailure("messageReactionAdd"));
+    const guildId = reaction.message.guildId;
+    if (!guildId) return;
+    void runtime
+      .handle(guildId, async (tenantRuntime) => {
+        const full = reaction.partial ? await reaction.fetch() : reaction;
+        const message = full.message.partial ? await full.message.fetch() : full.message;
+        if (message.author === null || message.author.bot) return;
+        await tenantRuntime.handlers.reactionAdd({
+          messageId: message.id,
+          channelId: message.channelId,
+          authorId: message.author.id,
+          content: message.content,
+          emoji: full.emoji.toString(),
+          stars: full.count,
+          userId: user.id,
+          userIsBot: user.bot,
+        });
+      })
+      .catch(onFailure("messageReactionAdd"));
   });
 
   client.on(Events.GuildMemberRemove, (member) => {
-    if (member.guild.id !== ctx.guildId) return;
-    void (async () => {
-      // A kick and a voluntary leave look the same to the gateway.
-      const kicked = await wasKicked(ctx, member.id).catch(() => false);
-      await deps.handlers.memberRemove({ userId: member.id, kicked });
-    })().catch(onFailure("guildMemberRemove"));
+    void runtime
+      .handle(member.guild.id, async (tenantRuntime) => {
+        const kicked = await wasKicked(tenantRuntime.ctx, member.id).catch(() => false);
+        await tenantRuntime.handlers.memberRemove({ userId: member.id, kicked });
+      })
+      .catch(onFailure("guildMemberRemove"));
   });
 
   client.on(Events.GuildBanAdd, (ban) => {
-    if (ban.guild.id !== ctx.guildId) return;
-    void deps.handlers.memberBan({ userId: ban.user.id }).catch(onFailure("guildBanAdd"));
+    void runtime
+      .handle(ban.guild.id, async (tenantRuntime) => {
+        await tenantRuntime.handlers.memberBan({ userId: ban.user.id });
+      })
+      .catch(onFailure("guildBanAdd"));
   });
 
-  client.on(Events.Error, (error) => ctx.logger.error({ err: error }, "discord client error"));
+  client.on(Events.Error, (error) => runtime.logger.error({ err: error }, "discord client error"));
 }
 
 /**

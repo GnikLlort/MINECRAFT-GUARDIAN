@@ -1,0 +1,30 @@
+[Unit]
+Description=Minecraft Guardian worker (pg-boss jobs)
+Documentation=file:/opt/guardian/docs/DEPLOYMENT.md
+After=network-online.target postgresql.service guardian-migrate.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=guardian
+Group=guardian
+WorkingDirectory=/opt/guardian
+EnvironmentFile=/etc/guardian/guardian.env
+Environment=NODE_ENV=production
+ExecStart=/usr/local/bin/pnpm --filter @guardian/worker start
+Restart=always
+RestartSec=5
+TimeoutStopSec=60
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# Encrypted backups are written here.
+ReadWritePaths=/var/lib/minecraft-guardian/backups
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

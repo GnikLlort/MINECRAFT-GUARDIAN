@@ -1,8 +1,7 @@
 import { z } from "zod";
 import { listQuarantineRecords, listRaidIncidents } from "@guardian/database";
 import { EMBED_COLORS, buildEmbed, userMention } from "@guardian/notifications";
-import { assertLockdownAllowed } from "@guardian/security";
-import { NotFoundError } from "@guardian/shared";
+import { ForbiddenError, NotFoundError } from "@guardian/shared";
 import { relativeTime, truncate } from "./helpers.js";
 import { integer, leaf, reasonSchema, snowflake, text, user, type CommandDefinition } from "./types.js";
 
@@ -26,8 +25,12 @@ export const securityCommand: CommandDefinition = {
       schema: z.object({ action: z.enum(["on", "off"]), reason: reasonSchema }),
       execute: async (ctx, input, io) => {
         // Lockdown rewrites channel permissions, so it is reserved for the
-        // owner identity even when a staff role holds security.lockdown.
-        assertLockdownAllowed(io.actorId, ctx.ownerDiscordId);
+        // owner of this server even when a staff role holds security.lockdown.
+        // The platform owner has no standing here unless this server's
+        // membership makes them its owner.
+        if (!(await ctx.authz.isTenantOwner(io.actorId))) {
+          throw new ForbiddenError("Only the owner of this server can change the lockdown");
+        }
         if (input.action === "on") {
           const verification = await ctx.security.get("verification");
           const activation = await ctx.lockdown.activate({
@@ -52,7 +55,11 @@ export const securityCommand: CommandDefinition = {
           });
           return;
         }
-        const release = await ctx.lockdown.release({ guildId: ctx.guildId, actorId: io.actorId, reason: input.reason });
+        const release = await ctx.lockdown.release({
+          guildId: ctx.guildId,
+          actorId: io.actorId,
+          reason: input.reason,
+        });
         await io.reply({
           embeds: [
             buildEmbed({
@@ -115,7 +122,11 @@ export const securityCommand: CommandDefinition = {
       schema: z.object({ page: z.number().int().min(1).max(1000).optional() }),
       execute: async (ctx, input, io) => {
         const page = input.page ?? 1;
-        const { items, total } = await listQuarantineRecords(ctx.db, { status: "active", page, pageSize: 10 });
+        const { items, total } = await listQuarantineRecords(ctx.db, {
+          status: "active",
+          page,
+          pageSize: 10,
+        });
         const description =
           items.length === 0
             ? "Nobody is quarantined."

@@ -22,7 +22,7 @@ const empty = z.object({}).strict();
 
 export const PAYLOADS = {
   [QUEUE.minecraftDispatch]: empty,
-  [QUEUE.minecraftCheck]: z.object({ serverId: z.uuid() }).strict(),
+  [QUEUE.minecraftCheck]: z.object({ serverId: z.uuid(), tenantId: z.uuid().optional(), guildId: z.string().optional() }).strict(),
   [QUEUE.moderationExpire]: empty,
   [QUEUE.securityExpire]: empty,
   [QUEUE.notificationsRetry]: empty,

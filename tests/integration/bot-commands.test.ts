@@ -86,7 +86,13 @@ afterAll(async () => {
 beforeEach(async () => {
   await testDb.reset();
   await bootstrapOwner(db, { ownerDiscordId: OWNER, discordGuildId: GUILD }, { actor: "system" });
-  discord = new FakeDiscordGateway({ id: GUILD, name: "Test Guild", ownerId: OWNER, memberCount: 5, iconUrl: null });
+  discord = new FakeDiscordGateway({
+    id: GUILD,
+    name: "Test Guild",
+    ownerId: OWNER,
+    memberCount: 5,
+    iconUrl: null,
+  });
   discord.addChannel({ id: MOD_LOG, name: "mod-log", type: 0 });
   discord.addChannel({ id: GENERAL, name: "general", type: 0 });
   ctx = await createBotContext({
@@ -176,11 +182,19 @@ describe("routing and authorization", () => {
     const notAnId = await invoke("mod", "kick", MOD, { user: "steve", reason: "Spamming" });
     expect(notAnId.text).toContain("Invalid options: user:");
 
-    const duration = await invoke("mod", "timeout", MOD, { user: MEMBER, reason: "Cooling off", duration: "soon" });
+    const duration = await invoke("mod", "timeout", MOD, {
+      user: MEMBER,
+      reason: "Cooling off",
+      duration: "soon",
+    });
     expect(duration.text).toBe("Duration must look like 30s, 10m, 2h or 1d12h");
     expect(discord.timeouts.size).toBe(0);
 
-    const tooLong = await invoke("mod", "timeout", MOD, { user: MEMBER, reason: "Cooling off", duration: "29d" });
+    const tooLong = await invoke("mod", "timeout", MOD, {
+      user: MEMBER,
+      reason: "Cooling off",
+      duration: "29d",
+    });
     expect(tooLong.text).toContain("must not exceed 28d");
   });
 
@@ -208,19 +222,34 @@ describe("routing and authorization", () => {
 
 describe("/mod", () => {
   it("warns a member and records the case, the warning and the audit entry", async () => {
-    const result = await invoke("mod", "warn", MOD, { user: MEMBER, reason: "Spamming invites", severity: "severe" });
+    const result = await invoke("mod", "warn", MOD, {
+      user: MEMBER,
+      reason: "Spamming invites",
+      severity: "severe",
+    });
     expect(result.embeds[0]?.title).toBe("Warning #1");
     const [warning] = await db.select().from(warnings);
-    expect(warning).toMatchObject({ targetDiscordId: MEMBER, moderatorDiscordId: MOD, severity: "severe", points: 3 });
+    expect(warning).toMatchObject({
+      targetDiscordId: MEMBER,
+      moderatorDiscordId: MOD,
+      severity: "severe",
+      points: 3,
+    });
     const [moderationCase] = await db.select().from(moderationCases);
     expect(moderationCase).toMatchObject({ action: "warn", source: "manual" });
-    const audit = await db.query.auditLogs.findFirst({ where: (table, { eq: equals }) => equals(table.action, "moderation.warn") });
+    const audit = await db.query.auditLogs.findFirst({
+      where: (table, { eq: equals }) => equals(table.action, "moderation.warn"),
+    });
     expect(audit?.actorId).toBe(MOD);
   });
 
   it("times a member out and lifts the timeout again", async () => {
     const before = Date.now();
-    const result = await invoke("mod", "timeout", MOD, { user: MEMBER, reason: "Cooling off", duration: "10m" });
+    const result = await invoke("mod", "timeout", MOD, {
+      user: MEMBER,
+      reason: "Cooling off",
+      duration: "10m",
+    });
     expect(result.embeds[0]?.title).toBe("Timeout #1");
     const until = discord.timeouts.get(MEMBER);
     expect(until?.getTime()).toBeGreaterThanOrEqual(before + 600_000);
@@ -281,7 +310,9 @@ describe("/mod", () => {
     const deleted = await invoke("mod", "case-delete", HEAD_MOD, { number: 1, reason: "Duplicate" });
     expect(deleted.embeds[0]?.title).toBe("Case #1 deleted");
     expect((await invoke("mod", "case", MOD, { number: 1 })).text).toBe("Case not found");
-    expect((await invoke("mod", "cases", MOD, { user: MEMBER })).embeds[0]?.footer?.text).toContain("1 total");
+    expect((await invoke("mod", "cases", MOD, { user: MEMBER })).embeds[0]?.footer?.text).toContain(
+      "1 total",
+    );
   });
 
   it("lists warnings and removes one by ID", async () => {
@@ -293,7 +324,10 @@ describe("/mod", () => {
     expect(list.embeds[0]?.description).toContain("minor (2 pt) - Second warning");
 
     const [first] = await db.select().from(warnings).where(eq(warnings.reason, "First warning"));
-    const removed = await invoke("mod", "warning-remove", HEAD_MOD, { id: first?.id ?? "", reason: "Issued by mistake" });
+    const removed = await invoke("mod", "warning-remove", HEAD_MOD, {
+      id: first?.id ?? "",
+      reason: "Issued by mistake",
+    });
     expect(removed.embeds[0]?.title).toBe("Warning removed");
     const after = await invoke("mod", "warnings", MOD, { user: MEMBER });
     expect(after.embeds[0]?.footer?.text).toBe("2 active point(s)");
@@ -344,10 +378,13 @@ describe("/mod", () => {
 describe("/security", () => {
   it("reserves lockdown for the owner even when a staff role holds the permission", async () => {
     const refused = await invoke("security", "lockdown", ADMIN, { action: "on", reason: "Raid in progress" });
-    expect(refused.text).toBe("Only the owner can perform this lockdown action");
+    expect(refused.text).toBe("Only the owner of this server can change the lockdown");
     expect(await db.select().from(lockdownSnapshots)).toHaveLength(0);
 
-    const activated = await invoke("security", "lockdown", OWNER, { action: "on", reason: "Raid in progress" });
+    const activated = await invoke("security", "lockdown", OWNER, {
+      action: "on",
+      reason: "Raid in progress",
+    });
     expect(activated.embeds[0]?.title).toBe("Lockdown activated");
     const [snapshot] = await db.select().from(lockdownSnapshots);
     expect(snapshot?.status).toBe("active");
@@ -391,7 +428,10 @@ describe("/security", () => {
     const list = await invoke("security", "quarantine", HEAD_MOD);
     expect(list.embeds[0]?.description).toContain(`<@${MEMBER}>`);
 
-    const released = await invoke("security", "release", HEAD_MOD, { user: MEMBER, reason: "Account verified manually" });
+    const released = await invoke("security", "release", HEAD_MOD, {
+      user: MEMBER,
+      reason: "Account verified manually",
+    });
     expect(released.embeds[0]?.title).toBe("Quarantine released");
     const [record] = await db.select().from(quarantineRecords);
     expect(record).toMatchObject({ status: "released", releasedBy: HEAD_MOD });
@@ -403,13 +443,21 @@ describe("/security", () => {
 
 describe("/mc", () => {
   it("adds, lists, checks and removes a server", async () => {
-    expect((await invoke("mc", "add", MEMBER, { name: "SMP", address: "smp.example.com", edition: "java" })).text).toContain(
-      "**Manage Minecraft servers**",
-    );
+    expect(
+      (await invoke("mc", "add", MEMBER, { name: "SMP", address: "smp.example.com", edition: "java" })).text,
+    ).toContain("**Manage Minecraft servers**");
 
-    const added = await invoke("mc", "add", ADMIN, { name: "SMP", address: "smp.example.com", edition: "java" });
+    const added = await invoke("mc", "add", ADMIN, {
+      name: "SMP",
+      address: "smp.example.com",
+      edition: "java",
+    });
     expect(added.embeds[0]?.title).toBe("Server added");
-    expect(added.embeds[0]?.fields).toContainEqual({ name: "Address", value: "`smp.example.com:25565`", inline: true });
+    expect(added.embeds[0]?.fields).toContainEqual({
+      name: "Address",
+      value: "`smp.example.com:25565`",
+      inline: true,
+    });
 
     const list = await invoke("mc", "list", MOD);
     expect(list.embeds[0]?.description).toBe("**SMP** - unknown");
@@ -417,7 +465,11 @@ describe("/mc", () => {
     const checked = await invoke("mc", "check", MOD, { name: "smp" });
     expect(checked.embeds[0]?.title).toBe("Check complete");
     expect(checked.embeds[0]?.fields).toContainEqual({ name: "Status", value: "online", inline: true });
-    expect(checked.embeds[0]?.fields).toContainEqual({ name: "Transition", value: "went_online", inline: true });
+    expect(checked.embeds[0]?.fields).toContainEqual({
+      name: "Transition",
+      value: "went_online",
+      inline: true,
+    });
 
     const removed = await invoke("mc", "remove", ADMIN, { name: "SMP" });
     expect(removed.embeds[0]?.title).toBe("Server removed");
@@ -426,14 +478,21 @@ describe("/mc", () => {
 
   it("reports unknown servers and invalid addresses", async () => {
     expect((await invoke("mc", "status", MOD, { name: "Nope" })).text).toBe('No server named "Nope"');
-    const invalid = await invoke("mc", "add", ADMIN, { name: "Bad", address: "https://example.com/path", edition: "java" });
+    const invalid = await invoke("mc", "add", ADMIN, {
+      name: "Bad",
+      address: "https://example.com/path",
+      edition: "java",
+    });
     expect(invalid.text).toContain("Address must be a hostname or IP address");
   });
 });
 
 describe("/ticket", () => {
   it("opens, claims and closes a ticket in its channel", async () => {
-    const opened = await invoke("ticket", "open", MEMBER, { type: "general", subject: "Cannot connect to the server" });
+    const opened = await invoke("ticket", "open", MEMBER, {
+      type: "general",
+      subject: "Cannot connect to the server",
+    });
     expect(opened.embeds[0]?.title).toBe("Ticket #1 opened");
     expect(opened.last?.ephemeral).toBe(false);
     const [ticket] = await db.select().from(tickets);
@@ -497,17 +556,34 @@ describe("/economy", () => {
   });
 
   it("adjusts a balance only with the community permission", async () => {
-    const denied = await invoke("economy", "adjust", MEMBER, { user: OTHER, amount: 100, reason: "Event prize" });
+    const denied = await invoke("economy", "adjust", MEMBER, {
+      user: OTHER,
+      amount: 100,
+      reason: "Event prize",
+    });
     expect(denied.text).toContain("**Manage community modules**");
 
-    const adjusted = await invoke("economy", "adjust", ADMIN, { user: OTHER, amount: 100, reason: "Event prize" });
+    const adjusted = await invoke("economy", "adjust", ADMIN, {
+      user: OTHER,
+      amount: 100,
+      reason: "Event prize",
+    });
     expect(adjusted.embeds[0]?.description).toBe(`<@${OTHER}>: +100 coins`);
     expect(adjusted.embeds[0]?.fields).toContainEqual({ name: "New balance", value: "100", inline: true });
   });
 
   it("lists the shop and buys an item", async () => {
-    const item = await ctx.economy.createShopItem({ name: "Golden name", description: "A shiny name", price: 100, type: "cosmetic" }, ADMIN);
-    await ctx.economy.credit({ discordId: MEMBER, amount: 150, type: "admin_adjust", idempotencyKey: "seed", createdBy: OWNER });
+    const item = await ctx.economy.createShopItem(
+      { name: "Golden name", description: "A shiny name", price: 100, type: "cosmetic" },
+      ADMIN,
+    );
+    await ctx.economy.credit({
+      discordId: MEMBER,
+      amount: 150,
+      type: "admin_adjust",
+      idempotencyKey: "seed",
+      createdBy: OWNER,
+    });
 
     const shop = await invoke("economy", "shop", MEMBER);
     expect(shop.embeds[0]?.description).toContain("**Golden name** - 100 coins");
@@ -531,7 +607,10 @@ describe("/giveaway", () => {
       duration: "2h",
     });
     expect(started.embeds[0]?.title).toBe("Giveaway started");
-    const id = String(started.embeds[0]?.fields?.find((field) => field.name === "Enter with")?.value).match(/id:([0-9a-f-]{36})/)?.[1] ?? "";
+    const id =
+      String(started.embeds[0]?.fields?.find((field) => field.name === "Enter with")?.value).match(
+        /id:([0-9a-f-]{36})/,
+      )?.[1] ?? "";
     expect(discord.messages.at(-1)?.payload.content).toContain("**Diamonds**");
 
     const entered = await invoke("giveaway", "enter", MEMBER, { id });

@@ -1,0 +1,31 @@
+[Unit]
+Description=Minecraft Guardian dashboard (Next.js)
+Documentation=file:/opt/guardian/docs/DEPLOYMENT.md
+After=network-online.target postgresql.service guardian-migrate.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=guardian
+Group=guardian
+WorkingDirectory=/opt/guardian
+EnvironmentFile=/etc/guardian/guardian.env
+Environment=NODE_ENV=production
+Environment=NEXT_TELEMETRY_DISABLED=1
+ExecStart=/usr/local/bin/pnpm --filter @guardian/dashboard start
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Hardening. The dashboard only writes its own build/runtime cache; logs go to journald.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/guardian/apps/dashboard/.next /opt/guardian/apps/dashboard/next-env.d.ts
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

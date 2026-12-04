@@ -9,6 +9,7 @@ import {
   warnings,
   type CaseEvidence,
 } from "../schema/moderation.js";
+import { requireTenantId } from "../tenant-scope.js";
 
 export type ModerationCaseRow = typeof moderationCases.$inferSelect;
 export type WarningRow = typeof warnings.$inferSelect;
@@ -39,9 +40,11 @@ export interface CreateCaseInput {
 }
 
 export async function createCase(db: DbExecutor, input: CreateCaseInput): Promise<ModerationCaseRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(moderationCases)
     .values({
+      tenantId,
       guildId: input.guildId,
       targetDiscordId: input.targetDiscordId,
       moderatorDiscordId: input.moderatorDiscordId,
@@ -61,11 +64,21 @@ export async function createCase(db: DbExecutor, input: CreateCaseInput): Promis
 }
 
 export async function getCaseById(db: Database, id: string): Promise<ModerationCaseRow | null> {
-  return (await db.query.moderationCases.findFirst({ where: eq(moderationCases.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.moderationCases.findFirst({
+      where: and(eq(moderationCases.id, id), eq(moderationCases.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function getCaseByNumber(db: Database, caseNumber: number): Promise<ModerationCaseRow | null> {
-  return (await db.query.moderationCases.findFirst({ where: eq(moderationCases.caseNumber, caseNumber) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.moderationCases.findFirst({
+      where: and(eq(moderationCases.caseNumber, caseNumber), eq(moderationCases.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export interface CaseFilters {
@@ -83,7 +96,8 @@ export async function listCases(
   db: Database,
   filters: CaseFilters,
 ): Promise<{ items: ModerationCaseRow[]; total: number }> {
-  const conditions: SQL[] = [];
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [eq(moderationCases.tenantId, tenantId)];
   if (filters.targetDiscordId) conditions.push(eq(moderationCases.targetDiscordId, filters.targetDiscordId));
   if (filters.moderatorDiscordId) conditions.push(eq(moderationCases.moderatorDiscordId, filters.moderatorDiscordId));
   if (filters.action) conditions.push(eq(moderationCases.action, filters.action));
@@ -109,16 +123,20 @@ export async function updateCase(
   id: string,
   patch: Partial<typeof moderationCases.$inferInsert>,
 ): Promise<ModerationCaseRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(moderationCases)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(moderationCases.id, id))
+    .where(and(eq(moderationCases.id, id), eq(moderationCases.tenantId, tenantId)))
     .returning();
   return rows[0] ?? null;
 }
 
 export async function countCasesByAction(db: Database, since?: Date): Promise<Record<string, number>> {
-  const where = since ? sql`${moderationCases.createdAt} >= ${since}` : undefined;
+  const tenantId = await requireTenantId(db);
+  const where = since
+    ? and(eq(moderationCases.tenantId, tenantId), sql`${moderationCases.createdAt} >= ${since}`)
+    : eq(moderationCases.tenantId, tenantId);
   const rows = await db
     .select({ action: moderationCases.action, value: count() })
     .from(moderationCases)
@@ -143,9 +161,10 @@ export async function createWarning(
     expiresAt?: Date | null;
   },
 ): Promise<WarningRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(warnings)
-    .values({ ...input, expiresAt: input.expiresAt ?? null })
+    .values({ tenantId, ...input, expiresAt: input.expiresAt ?? null })
     .returning();
   const row = rows[0];
   if (!row) throw new Error("createWarning returned no row");
@@ -153,11 +172,13 @@ export async function createWarning(
 }
 
 export async function listActiveWarnings(db: Database, targetDiscordId: string, now = new Date()): Promise<WarningRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(warnings)
     .where(
       and(
+        eq(warnings.tenantId, tenantId),
         eq(warnings.targetDiscordId, targetDiscordId),
         eq(warnings.active, true),
         sql`(${warnings.expiresAt} IS NULL OR ${warnings.expiresAt} > ${now})`,
@@ -168,11 +189,13 @@ export async function listActiveWarnings(db: Database, targetDiscordId: string, 
 
 /** Sum of points from active, unexpired warnings. */
 export async function sumActiveWarningPoints(db: Database, targetDiscordId: string, now = new Date()): Promise<number> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ value: sql<number>`coalesce(sum(${warnings.points}), 0)::int` })
     .from(warnings)
     .where(
       and(
+        eq(warnings.tenantId, tenantId),
         eq(warnings.targetDiscordId, targetDiscordId),
         eq(warnings.active, true),
         sql`(${warnings.expiresAt} IS NULL OR ${warnings.expiresAt} > ${now})`,
@@ -186,14 +209,16 @@ export async function removeWarning(
   id: string,
   input: { removedBy: string; reason: string },
 ): Promise<WarningRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(warnings)
     .set({ active: false, removedAt: new Date(), removedBy: input.removedBy, removalReason: input.reason })
-    .where(and(eq(warnings.id, id), eq(warnings.active, true)))
+    .where(and(eq(warnings.tenantId, tenantId), eq(warnings.id, id), eq(warnings.active, true)))
     .returning();
   return rows[0] ?? null;
 }
 
+/** Global retention sweep; expires warnings for every tenant. */
 export async function expireWarnings(db: Database, now = new Date()): Promise<number> {
   const rows = await db
     .update(warnings)
@@ -216,9 +241,10 @@ export async function createPunishment(
     expiresAt?: Date | null;
   },
 ): Promise<PunishmentRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(punishments)
-    .values({ ...input, expiresAt: input.expiresAt ?? null })
+    .values({ tenantId, ...input, expiresAt: input.expiresAt ?? null })
     .returning();
   const row = rows[0];
   if (!row) throw new Error("createPunishment returned no row");
@@ -230,9 +256,11 @@ export async function getActivePunishment(
   targetDiscordId: string,
   type: PunishmentRow["type"],
 ): Promise<PunishmentRow | null> {
+  const tenantId = await requireTenantId(db);
   return (
     (await db.query.punishments.findFirst({
       where: and(
+        eq(punishments.tenantId, tenantId),
         eq(punishments.targetDiscordId, targetDiscordId),
         eq(punishments.type, type),
         eq(punishments.status, "active"),
@@ -247,14 +275,22 @@ export async function endPunishment(
   id: string,
   input: { status: "expired" | "revoked" | "completed"; endReason: string },
 ): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(punishments)
     .set({ status: input.status, endedAt: new Date(), endReason: input.endReason })
-    .where(and(eq(punishments.id, id), eq(punishments.status, "active")))
+    .where(
+      and(
+        eq(punishments.tenantId, tenantId),
+        eq(punishments.id, id),
+        eq(punishments.status, "active"),
+      ),
+    )
     .returning({ id: punishments.id });
   return rows.length > 0;
 }
 
+/** Global expiry sweep: returns due rows from every tenant with their tenant. */
 export async function listDuePunishments(db: Database, now = new Date()): Promise<PunishmentRow[]> {
   return db
     .select()
@@ -263,10 +299,11 @@ export async function listDuePunishments(db: Database, now = new Date()): Promis
 }
 
 export async function countActivePunishments(db: Database): Promise<Record<string, number>> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ type: punishments.type, value: count() })
     .from(punishments)
-    .where(eq(punishments.status, "active"))
+    .where(and(eq(punishments.tenantId, tenantId), eq(punishments.status, "active")))
     .groupBy(punishments.type);
   return Object.fromEntries(rows.map((row) => [row.type, row.value]));
 }
@@ -279,20 +316,31 @@ export async function createAppeal(
   db: DbExecutor,
   input: { caseId: string; targetDiscordId: string; submittedBy: string; reason: string },
 ): Promise<AppealRow> {
-  const rows = await db.insert(appeals).values(input).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db.insert(appeals).values({ ...input, tenantId }).returning();
   const row = rows[0];
   if (!row) throw new Error("createAppeal returned no row");
   return row;
 }
 
 export async function getAppealById(db: Database, id: string): Promise<AppealRow | null> {
-  return (await db.query.appeals.findFirst({ where: eq(appeals.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.appeals.findFirst({
+      where: and(eq(appeals.id, id), eq(appeals.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function getOpenAppealForCase(db: Database, caseId: string): Promise<AppealRow | null> {
+  const tenantId = await requireTenantId(db);
   return (
     (await db.query.appeals.findFirst({
-      where: and(eq(appeals.caseId, caseId), eq(appeals.status, "pending")),
+      where: and(
+        eq(appeals.tenantId, tenantId),
+        eq(appeals.caseId, caseId),
+        eq(appeals.status, "pending"),
+      ),
     })) ?? null
   );
 }
@@ -301,7 +349,8 @@ export async function listAppeals(
   db: Database,
   filters: { status?: AppealRow["status"]; targetDiscordId?: string; page: number; pageSize: number },
 ): Promise<{ items: AppealRow[]; total: number }> {
-  const conditions: SQL[] = [];
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [eq(appeals.tenantId, tenantId)];
   if (filters.status) conditions.push(eq(appeals.status, filters.status));
   if (filters.targetDiscordId) conditions.push(eq(appeals.targetDiscordId, filters.targetDiscordId));
   const where = conditions.length > 0 ? and(...conditions) : undefined;
@@ -323,10 +372,11 @@ export async function reviewAppeal(
   id: string,
   input: { status: "approved" | "denied"; reviewedBy: string; reviewNotes: string },
 ): Promise<AppealRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(appeals)
     .set({ ...input, reviewedAt: new Date(), updatedAt: new Date() })
-    .where(and(eq(appeals.id, id), eq(appeals.status, "pending")))
+    .where(and(eq(appeals.tenantId, tenantId), eq(appeals.id, id), eq(appeals.status, "pending")))
     .returning();
   return rows[0] ?? null;
 }
@@ -336,15 +386,25 @@ export async function reviewAppeal(
 /* -------------------------------------------------------------------------- */
 
 export async function listAutomodRules(db: Database, guildId: string, enabledOnly = false): Promise<AutomodRuleRow[]> {
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [eq(automodRules.tenantId, tenantId)];
+  // The guild id is kept for call-site clarity; the tenant is authoritative.
+  if (guildId) conditions.push(eq(automodRules.guildId, guildId));
+  if (enabledOnly) conditions.push(eq(automodRules.enabled, true));
   return db
     .select()
     .from(automodRules)
-    .where(enabledOnly ? and(eq(automodRules.guildId, guildId), eq(automodRules.enabled, true)) : eq(automodRules.guildId, guildId))
+    .where(and(...conditions))
     .orderBy(automodRules.name);
 }
 
 export async function getAutomodRule(db: Database, id: string): Promise<AutomodRuleRow | null> {
-  return (await db.query.automodRules.findFirst({ where: eq(automodRules.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.automodRules.findFirst({
+      where: and(eq(automodRules.id, id), eq(automodRules.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function createAutomodRule(
@@ -359,9 +419,10 @@ export async function createAutomodRule(
     timeoutSeconds?: number | null;
   },
 ): Promise<AutomodRuleRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(automodRules)
-    .values({ ...input, timeoutSeconds: input.timeoutSeconds ?? null })
+    .values({ tenantId, ...input, timeoutSeconds: input.timeoutSeconds ?? null })
     .returning();
   const row = rows[0];
   if (!row) throw new Error("createAutomodRule returned no row");
@@ -373,16 +434,21 @@ export async function updateAutomodRule(
   id: string,
   patch: Partial<typeof automodRules.$inferInsert>,
 ): Promise<AutomodRuleRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(automodRules)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(automodRules.id, id))
+    .where(and(eq(automodRules.id, id), eq(automodRules.tenantId, tenantId)))
     .returning();
   return rows[0] ?? null;
 }
 
 export async function deleteAutomodRule(db: DbExecutor, id: string): Promise<boolean> {
-  const rows = await db.delete(automodRules).where(eq(automodRules.id, id)).returning({ id: automodRules.id });
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .delete(automodRules)
+    .where(and(eq(automodRules.id, id), eq(automodRules.tenantId, tenantId)))
+    .returning({ id: automodRules.id });
   return rows.length > 0;
 }
 
@@ -403,9 +469,11 @@ export async function createEvidence(
     metadata?: Record<string, unknown>;
   },
 ): Promise<EvidenceRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(moderationEvidence)
     .values({
+      tenantId,
       caseId: input.caseId,
       type: input.type,
       channelId: input.channelId ?? null,
@@ -422,5 +490,9 @@ export async function createEvidence(
 }
 
 export async function listEvidence(db: Database, caseId: string): Promise<EvidenceRow[]> {
-  return db.select().from(moderationEvidence).where(eq(moderationEvidence.caseId, caseId));
+  const tenantId = await requireTenantId(db);
+  return db
+    .select()
+    .from(moderationEvidence)
+    .where(and(eq(moderationEvidence.tenantId, tenantId), eq(moderationEvidence.caseId, caseId)));
 }

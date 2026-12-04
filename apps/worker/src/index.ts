@@ -1,6 +1,7 @@
 import { EngagementService, GiveawayService } from "@guardian/community";
 import { loadDotEnv, loadWorkerConfig } from "@guardian/config";
-import { SettingsRepository, createDatabase } from "@guardian/database";
+import { AuthorizationService } from "@guardian/permissions";
+import { SettingsRepository, createDatabase, currentGuildId } from "@guardian/database";
 import { DiscordRestGateway } from "@guardian/discord";
 import { MinecraftMonitor } from "@guardian/minecraft";
 import { NotificationRouter, NotificationService } from "@guardian/notifications";
@@ -18,8 +19,18 @@ async function main(): Promise<void> {
     max: 8,
     applicationName: "guardian-worker",
   });
-  const discord = new DiscordRestGateway({ token: config.discordToken, guildId: config.discordGuildId, logger });
+  const discord = new DiscordRestGateway({
+    token: config.discordToken,
+    // Jobs execute inside a tenant scope, which supplies the guild.
+    guildId: () => {
+      const guildId = currentGuildId();
+      if (!guildId) throw new Error("Discord guild id must be resolved from a tenant context");
+      return guildId;
+    },
+    logger,
+  });
   const settings = new SettingsRepository(database.db);
+  const authz = new AuthorizationService(database.db, config.ownerDiscordId);
   const notifications = new NotificationService(database.db, discord, logger);
   const dispatcher = new NotificationRouter({ db: database.db, notifications, logger });
   const monitor = new MinecraftMonitor({
@@ -35,14 +46,29 @@ async function main(): Promise<void> {
     dispatcher,
     logger,
     ownerDiscordId: config.ownerDiscordId,
+    isOwner: (discordId) => authz.isTenantOwner(discordId),
     publicBaseUrl: config.appUrl,
     // The worker only releases quarantines and expires links; it never
     // validates a CAPTCHA, so no Turnstile secret is needed here.
     turnstileSecretKey: "",
     expectedHostname: config.appHostname,
   });
-  const engagement = new EngagementService({ db: database.db, discord, settings, logger, guildId: config.discordGuildId, dispatcher });
-  const giveaways = new GiveawayService({ db: database.db, discord, settings, logger, guildId: config.discordGuildId, dispatcher });
+  const engagement = new EngagementService({
+    db: database.db,
+    discord,
+    settings,
+    logger,
+    guildId: config.discordGuildId,
+    dispatcher,
+  });
+  const giveaways = new GiveawayService({
+    db: database.db,
+    discord,
+    settings,
+    logger,
+    guildId: config.discordGuildId,
+    dispatcher,
+  });
 
   let stopping = false;
   const worker = createWorker({
@@ -66,7 +92,13 @@ async function main(): Promise<void> {
     pgBossSchema: config.pgBossSchema,
     dispatchSeconds: config.monitorDispatchSeconds,
     enqueue: (queue, payload, options) =>
-      worker.boss.send(queue, payload, options?.singletonKey ? { singletonKey: options.singletonKey, singletonSeconds: options.singletonSeconds } : undefined),
+      worker.boss.send(
+        queue,
+        payload,
+        options?.singletonKey
+          ? { singletonKey: options.singletonKey, singletonSeconds: options.singletonSeconds }
+          : undefined,
+      ),
   });
 
   const health = createHealthServer({

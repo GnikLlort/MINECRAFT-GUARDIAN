@@ -27,8 +27,9 @@ import {
   type VerificationSessionRow,
 } from "@guardian/database";
 import { EMBED_COLORS, buildEmbed, type NotificationDispatcher } from "@guardian/notifications";
-import { assertNotOwner } from "@guardian/permissions";
+import { isOwner } from "@guardian/permissions";
 import {
+  ForbiddenError,
   HOUR_MS,
   MINUTE_MS,
   NotFoundError,
@@ -95,6 +96,13 @@ export interface VerificationServiceOptions {
   dispatcher: NotificationDispatcher;
   logger: Logger;
   ownerDiscordId: string;
+  /**
+   * Resolves the owner of the active tenant. Defaults to the configured
+   * platform owner for legacy single-server installations; the bot, dashboard
+   * and worker pass `AuthorizationService.isTenantOwner` so immunity follows
+   * the server, not the deployment.
+   */
+  isOwner?: (discordId: string) => Promise<boolean>;
   /** Public origin of the dashboard, for example `https://guardian.example.com`. */
   publicBaseUrl: string;
   turnstileSecretKey: string;
@@ -159,16 +167,14 @@ export class VerificationService {
     return guild.guildId;
   }
 
-  private async collectSignals(
-    input: {
-      discordId: string;
-      accountCreatedAt: Date;
-      username: string;
-      hasCustomAvatar: boolean;
-      joinedDuringJoinFlood?: boolean;
-      messageViolations?: RiskInput["messageViolations"];
-    },
-  ): Promise<RiskInput> {
+  private async collectSignals(input: {
+    discordId: string;
+    accountCreatedAt: Date;
+    username: string;
+    hasCustomAvatar: boolean;
+    joinedDuringJoinFlood?: boolean;
+    messageViolations?: RiskInput["messageViolations"];
+  }): Promise<RiskInput> {
     const now = this.now();
     const since = new Date(now.getTime() - SIGNAL_WINDOW_MS);
     const [failedCaptchaAttempts, sessionsStarted, recentLeaves, activeRaid] = await Promise.all([
@@ -253,7 +259,10 @@ export class VerificationService {
         discordId: input.discordId,
         joinedAt: input.joinedAt,
         accountCreatedAt: input.accountCreatedAt,
-        accountAgeHours: Math.max(0, Math.round((now.getTime() - input.accountCreatedAt.getTime()) / HOUR_MS)),
+        accountAgeHours: Math.max(
+          0,
+          Math.round((now.getTime() - input.accountCreatedAt.getTime()) / HOUR_MS),
+        ),
         initialRiskScore: 0,
         status: "verified",
       });
@@ -263,7 +272,10 @@ export class VerificationService {
     const previous = await getMemberVerification(db, input.discordId);
     const riskInput = await this.collectSignals(input);
     const risk = assessRisk(riskInput, policy);
-    const accountAgeHours = Math.max(0, Math.round((now.getTime() - input.accountCreatedAt.getTime()) / HOUR_MS));
+    const accountAgeHours = Math.max(
+      0,
+      Math.round((now.getTime() - input.accountCreatedAt.getTime()) / HOUR_MS),
+    );
 
     await insertRiskAssessment(db, {
       discordId: input.discordId,
@@ -321,7 +333,10 @@ export class VerificationService {
         reason: `Automatic quarantine: risk score ${risk.score} at join`,
         actorId: "system:verification",
         roleId: quarantineCfg.roleId,
-        expiresAt: quarantineCfg.autoReleaseMinutes > 0 ? new Date(now.getTime() + quarantineCfg.autoReleaseMinutes * MINUTE_MS) : null,
+        expiresAt:
+          quarantineCfg.autoReleaseMinutes > 0
+            ? new Date(now.getTime() + quarantineCfg.autoReleaseMinutes * MINUTE_MS)
+            : null,
       });
       await this.alertStaff(
         "security.quarantine",
@@ -407,26 +422,36 @@ export class VerificationService {
       dmDelivered = await this.sendVerificationDm(input.discordId, verificationUrl, cfg);
     }
     if (!dmDelivered && cfg.fallbackChannelId) {
-      await this.alertStaff("verification.link", `verifylink:${input.discordId}:${now.toISOString().slice(0, 13)}`, cfg.fallbackChannelId, {
-        content: `<@${input.discordId}> your verification link (valid for ${Math.round(cfg.sessionTtlMinutes / 60)} hours): ${verificationUrl}`,
-        allowedMentions: { users: [input.discordId] },
-      });
+      await this.alertStaff(
+        "verification.link",
+        `verifylink:${input.discordId}:${now.toISOString().slice(0, 13)}`,
+        cfg.fallbackChannelId,
+        {
+          content: `<@${input.discordId}> your verification link (valid for ${Math.round(cfg.sessionTtlMinutes / 60)} hours): ${verificationUrl}`,
+          allowedMentions: { users: [input.discordId] },
+        },
+      );
     }
 
     if (risk.action === "additional_checks") {
-      await this.alertStaff("verification.additional_checks", `additional:${input.discordId}:${now.toISOString().slice(0, 13)}`, cfg.staffAlertChannelId, {
-        embeds: [
-          buildEmbed({
-            title: "Member requires additional checks",
-            color: EMBED_COLORS.info,
-            fields: [
-              { name: "Member", value: `<@${input.discordId}>`, inline: true },
-              { name: "Risk score", value: String(risk.score), inline: true },
-              { name: "Signals", value: this.formatSignals(risk.signals) },
-            ],
-          }),
-        ],
-      });
+      await this.alertStaff(
+        "verification.additional_checks",
+        `additional:${input.discordId}:${now.toISOString().slice(0, 13)}`,
+        cfg.staffAlertChannelId,
+        {
+          embeds: [
+            buildEmbed({
+              title: "Member requires additional checks",
+              color: EMBED_COLORS.info,
+              fields: [
+                { name: "Member", value: `<@${input.discordId}>`, inline: true },
+                { name: "Risk score", value: String(risk.score), inline: true },
+                { name: "Signals", value: this.formatSignals(risk.signals) },
+              ],
+            }),
+          ],
+        },
+      );
     }
 
     return {
@@ -447,7 +472,11 @@ export class VerificationService {
       .slice(0, 1024);
   }
 
-  private async sendVerificationDm(discordId: string, url: string, cfg: VerificationConfig): Promise<boolean> {
+  private async sendVerificationDm(
+    discordId: string,
+    url: string,
+    cfg: VerificationConfig,
+  ): Promise<boolean> {
     try {
       const messageId = await this.options.discord.sendDirectMessage(discordId, {
         embeds: [
@@ -482,7 +511,12 @@ export class VerificationService {
    * Records that the holder of the link proved their Discord identity through
    * OAuth2. The OAuth user ID must equal the session's Discord ID.
    */
-  async completeOAuth(input: { token: string; discordUserId: string; ipAddress?: string | null; userAgent?: string | null }): Promise<
+  async completeOAuth(input: {
+    token: string;
+    discordUserId: string;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<
     { ok: true } | { ok: false; code: "invalid_link" | "expired" | "closed" | "identity_mismatch" }
   > {
     const { db } = this.options;
@@ -493,7 +527,8 @@ export class VerificationService {
       await updateVerificationSession(db, session.id, { status: "expired" });
       return { ok: false, code: "expired" };
     }
-    if (session.status !== "pending" && session.status !== "oauth_completed") return { ok: false, code: "closed" };
+    if (session.status !== "pending" && session.status !== "oauth_completed")
+      return { ok: false, code: "closed" };
 
     if (session.discordId !== input.discordUserId) {
       await insertSecurityEvent(db, {
@@ -616,7 +651,12 @@ export class VerificationService {
         severity: attemptsLeft === 0 ? "medium" : "low",
         discordId: session.discordId,
         description: `CAPTCHA validation failed (${result.reason ?? "invalid"})`,
-        metadata: { sessionId: session.id, reason: result.reason, errorCodes: result.errorCodes, attemptsLeft },
+        metadata: {
+          sessionId: session.id,
+          reason: result.reason,
+          errorCodes: result.errorCodes,
+          attemptsLeft,
+        },
       });
       if (attemptsLeft === 0) {
         await updateVerificationSession(db, session.id, { status: "revoked" });
@@ -628,19 +668,24 @@ export class VerificationService {
       }
       // One alert per failed attempt, keyed by the attempt number.
       const alertConfig = await this.config.get("verification");
-      await this.alertStaff("verification.captcha_failed", `captcha:${session.id}:${attemptNumber}`, alertConfig.staffAlertChannelId, {
-        embeds: [
-          buildEmbed({
-            title: attemptsLeft === 0 ? "Verification attempts exhausted" : "CAPTCHA validation failed",
-            color: attemptsLeft === 0 ? EMBED_COLORS.danger : EMBED_COLORS.warning,
-            fields: [
-              { name: "Member", value: `<@${session.discordId}>`, inline: true },
-              { name: "Attempts left", value: String(attemptsLeft), inline: true },
-              { name: "Reason", value: (result.reason ?? "invalid").slice(0, 200) },
-            ],
-          }),
-        ],
-      });
+      await this.alertStaff(
+        "verification.captcha_failed",
+        `captcha:${session.id}:${attemptNumber}`,
+        alertConfig.staffAlertChannelId,
+        {
+          embeds: [
+            buildEmbed({
+              title: attemptsLeft === 0 ? "Verification attempts exhausted" : "CAPTCHA validation failed",
+              color: attemptsLeft === 0 ? EMBED_COLORS.danger : EMBED_COLORS.warning,
+              fields: [
+                { name: "Member", value: `<@${session.discordId}>`, inline: true },
+                { name: "Attempts left", value: String(attemptsLeft), inline: true },
+                { name: "Reason", value: (result.reason ?? "invalid").slice(0, 200) },
+              ],
+            }),
+          ],
+        },
+      );
       return { ok: false, code: "captcha_failed", reason: result.reason, attemptsLeft };
     }
 
@@ -676,7 +721,12 @@ export class VerificationService {
     await updateVerificationSession(db, session.id, { status: "completed", completedAt: now });
 
     if (ageHours < cfg.minAccountAgeHours) {
-      await this.holdForReview(session.discordId, risk.score, risk.action, `Account age ${Math.round(ageHours)}h is below the configured minimum of ${cfg.minAccountAgeHours}h`);
+      await this.holdForReview(
+        session.discordId,
+        risk.score,
+        risk.action,
+        `Account age ${Math.round(ageHours)}h is below the configured minimum of ${cfg.minAccountAgeHours}h`,
+      );
       return { ok: true, status: "staff_review", riskScore: risk.score, reason: "account_too_new" };
     }
     if (risk.action === "quarantine" || risk.action === "containment") {
@@ -691,25 +741,38 @@ export class VerificationService {
         reason: `Automatic quarantine: risk score ${risk.score} at verification`,
         actorId: "system:verification",
         roleId: quarantineCfg.roleId,
-        expiresAt: quarantineCfg.autoReleaseMinutes > 0 ? new Date(now.getTime() + quarantineCfg.autoReleaseMinutes * MINUTE_MS) : null,
+        expiresAt:
+          quarantineCfg.autoReleaseMinutes > 0
+            ? new Date(now.getTime() + quarantineCfg.autoReleaseMinutes * MINUTE_MS)
+            : null,
       });
-      await this.alertStaff("security.quarantine", `quarantine:${session.discordId}:${session.id}`, cfg.staffAlertChannelId ?? quarantineCfg.notifyChannelId, {
-        embeds: [
-          buildEmbed({
-            title: "Member quarantined after verification",
-            color: EMBED_COLORS.danger,
-            fields: [
-              { name: "Member", value: `<@${session.discordId}>`, inline: true },
-              { name: "Risk score", value: String(risk.score), inline: true },
-              { name: "Signals", value: this.formatSignals(risk.signals) },
-            ],
-          }),
-        ],
-      });
+      await this.alertStaff(
+        "security.quarantine",
+        `quarantine:${session.discordId}:${session.id}`,
+        cfg.staffAlertChannelId ?? quarantineCfg.notifyChannelId,
+        {
+          embeds: [
+            buildEmbed({
+              title: "Member quarantined after verification",
+              color: EMBED_COLORS.danger,
+              fields: [
+                { name: "Member", value: `<@${session.discordId}>`, inline: true },
+                { name: "Risk score", value: String(risk.score), inline: true },
+                { name: "Signals", value: this.formatSignals(risk.signals) },
+              ],
+            }),
+          ],
+        },
+      );
       return { ok: true, status: "quarantined", riskScore: risk.score, reason: "risk_threshold" };
     }
     if (risk.action === "restricted") {
-      await this.holdForReview(session.discordId, risk.score, risk.action, `Risk score ${risk.score} at verification`);
+      await this.holdForReview(
+        session.discordId,
+        risk.score,
+        risk.action,
+        `Risk score ${risk.score} at verification`,
+      );
       return { ok: true, status: "staff_review", riskScore: risk.score, reason: "risk_threshold" };
     }
 
@@ -723,7 +786,12 @@ export class VerificationService {
     return { ok: true, status: "verified", riskScore: risk.score };
   }
 
-  private async holdForReview(discordId: string, score: number, action: RiskAction, reason: string): Promise<void> {
+  private async holdForReview(
+    discordId: string,
+    score: number,
+    action: RiskAction,
+    reason: string,
+  ): Promise<void> {
     const cfg = await this.config.get("verification");
     await updateMemberVerification(this.options.db, discordId, {
       status: "staff_review",
@@ -731,24 +799,36 @@ export class VerificationService {
       riskAction: action,
       decisionReason: reason,
     });
-    await this.alertStaff("verification.review", `review:${discordId}:${this.now().toISOString().slice(0, 13)}`, cfg.staffAlertChannelId, {
-      embeds: [
-        buildEmbed({
-          title: "Member held for staff review",
-          color: EMBED_COLORS.warning,
-          description: reason,
-          fields: [
-            { name: "Member", value: `<@${discordId}>`, inline: true },
-            { name: "Risk score", value: String(score), inline: true },
-          ],
-        }),
-      ],
-    });
+    await this.alertStaff(
+      "verification.review",
+      `review:${discordId}:${this.now().toISOString().slice(0, 13)}`,
+      cfg.staffAlertChannelId,
+      {
+        embeds: [
+          buildEmbed({
+            title: "Member held for staff review",
+            color: EMBED_COLORS.warning,
+            description: reason,
+            fields: [
+              { name: "Member", value: `<@${discordId}>`, inline: true },
+              { name: "Risk score", value: String(score), inline: true },
+            ],
+          }),
+        ],
+      },
+    );
   }
 
   private async grantVerified(
     discordId: string,
-    input: { method: string; riskScore: number; riskAction: RiskAction; reason: string; cfg: VerificationConfig; actorId?: string },
+    input: {
+      method: string;
+      riskScore: number;
+      riskAction: RiskAction;
+      reason: string;
+      cfg: VerificationConfig;
+      actorId?: string;
+    },
   ): Promise<void> {
     const { db, discord } = this.options;
     const now = this.now();
@@ -767,9 +847,11 @@ export class VerificationService {
       await discord.addMemberRole(discordId, input.cfg.verifiedRoleId, "Guardian: member verified");
     }
     if (input.cfg.newMemberRoleId) {
-      await discord.removeMemberRole(discordId, input.cfg.newMemberRoleId, "Guardian: verification complete").catch((error: unknown) => {
-        this.options.logger.warn({ err: error, discordId }, "could not remove the new member role");
-      });
+      await discord
+        .removeMemberRole(discordId, input.cfg.newMemberRoleId, "Guardian: verification complete")
+        .catch((error: unknown) => {
+          this.options.logger.warn({ err: error, discordId }, "could not remove the new member role");
+        });
     }
     await insertSecurityEvent(db, {
       guildId: await this.guildId(),
@@ -782,6 +864,14 @@ export class VerificationService {
     });
   }
 
+  /** Refuses to quarantine or deny the owner of this server. */
+  private async assertNotOwner(discordId: string, action: string): Promise<void> {
+    const check = this.options.isOwner ?? (async (id: string) => isOwner(id, this.options.ownerDiscordId));
+    if (await check(discordId)) {
+      throw new ForbiddenError(`The owner of this server cannot be ${action}`);
+    }
+  }
+
   private async applyQuarantine(input: {
     discordId: string;
     reason: string;
@@ -789,7 +879,7 @@ export class VerificationService {
     roleId: string | null;
     expiresAt: Date | null;
   }): Promise<void> {
-    assertNotOwner(input.discordId, this.options.ownerDiscordId, "quarantined");
+    await this.assertNotOwner(input.discordId, "quarantined");
     const record = await createQuarantine(this.options.db, {
       discordId: input.discordId,
       reason: input.reason,
@@ -797,7 +887,11 @@ export class VerificationService {
       expiresAt: input.expiresAt,
     });
     if (record && input.roleId) {
-      await this.options.discord.addMemberRole(input.discordId, input.roleId, `Guardian: ${input.reason}`.slice(0, 512));
+      await this.options.discord.addMemberRole(
+        input.discordId,
+        input.roleId,
+        `Guardian: ${input.reason}`.slice(0, 512),
+      );
     }
     if (record) {
       await writeAuditLog(this.options.db, {
@@ -826,12 +920,16 @@ export class VerificationService {
     const verification = await getMemberVerification(db, input.discordId);
     if (!verification) throw new NotFoundError("Member has no verification record");
     const now = this.now();
-    const actor = { actorId: input.actorId, actorType: "discord_user" as const, ipAddress: input.ipAddress ?? null };
+    const actor = {
+      actorId: input.actorId,
+      actorType: "discord_user" as const,
+      ipAddress: input.ipAddress ?? null,
+    };
 
     // Checked before any state is written, so a refused decision cannot leave
     // the owner's record in a denied or quarantined state.
-    if (input.decision === "deny") assertNotOwner(input.discordId, this.options.ownerDiscordId, "denied verification");
-    if (input.decision === "quarantine") assertNotOwner(input.discordId, this.options.ownerDiscordId, "quarantined");
+    if (input.decision === "deny") await this.assertNotOwner(input.discordId, "denied verification");
+    if (input.decision === "quarantine") await this.assertNotOwner(input.discordId, "quarantined");
 
     if (input.decision === "approve") {
       await this.grantVerified(input.discordId, {
@@ -842,7 +940,14 @@ export class VerificationService {
         cfg,
         actorId: input.actorId,
       });
-      await writeAuditLog(db, { ...actor, action: "verification.review.approved", targetType: "user", targetId: input.discordId, result: "success", metadata: { reason: input.reason } });
+      await writeAuditLog(db, {
+        ...actor,
+        action: "verification.review.approved",
+        targetType: "user",
+        targetId: input.discordId,
+        result: "success",
+        metadata: { reason: input.reason },
+      });
     } else if (input.decision === "deny") {
       await updateMemberVerification(db, input.discordId, {
         status: "failed",
@@ -850,7 +955,14 @@ export class VerificationService {
         reviewedBy: input.actorId,
         reviewedAt: now,
       });
-      await writeAuditLog(db, { ...actor, action: "verification.review.denied", targetType: "user", targetId: input.discordId, result: "success", metadata: { reason: input.reason } });
+      await writeAuditLog(db, {
+        ...actor,
+        action: "verification.review.denied",
+        targetType: "user",
+        targetId: input.discordId,
+        result: "success",
+        metadata: { reason: input.reason },
+      });
     } else {
       await updateMemberVerification(db, input.discordId, {
         status: "quarantined",
@@ -863,9 +975,19 @@ export class VerificationService {
         reason: input.reason,
         actorId: input.actorId,
         roleId: quarantineCfg.roleId,
-        expiresAt: quarantineCfg.autoReleaseMinutes > 0 ? new Date(now.getTime() + quarantineCfg.autoReleaseMinutes * MINUTE_MS) : null,
+        expiresAt:
+          quarantineCfg.autoReleaseMinutes > 0
+            ? new Date(now.getTime() + quarantineCfg.autoReleaseMinutes * MINUTE_MS)
+            : null,
       });
-      await writeAuditLog(db, { ...actor, action: "verification.review.quarantined", targetType: "user", targetId: input.discordId, result: "success", metadata: { reason: input.reason } });
+      await writeAuditLog(db, {
+        ...actor,
+        action: "verification.review.quarantined",
+        targetType: "user",
+        targetId: input.discordId,
+        result: "success",
+        metadata: { reason: input.reason },
+      });
     }
     const updated = await getMemberVerification(db, input.discordId);
     if (!updated) throw new NotFoundError("Member has no verification record");
@@ -879,7 +1001,11 @@ export class VerificationService {
     const record = await getActiveQuarantine(db, input.discordId);
     if (!record) return false;
     if (quarantineCfg.roleId) {
-      await discord.removeMemberRole(input.discordId, quarantineCfg.roleId, `Guardian: ${input.reason}`.slice(0, 512));
+      await discord.removeMemberRole(
+        input.discordId,
+        quarantineCfg.roleId,
+        `Guardian: ${input.reason}`.slice(0, 512),
+      );
     }
     await releaseQuarantineRow(db, record.id, { releasedBy: input.actorId, reason: input.reason });
     await updateMemberVerification(db, input.discordId, {

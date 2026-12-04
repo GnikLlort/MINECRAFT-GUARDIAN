@@ -29,6 +29,20 @@
       "when": 1796382886979,
       "tag": "0003_notification_management_data",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796391720364,
+      "tag": "0004_multi_tenant",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796391721364,
+      "tag": "0005_tenant_rls",
+      "breakpoints": true
     }
   ]
 }

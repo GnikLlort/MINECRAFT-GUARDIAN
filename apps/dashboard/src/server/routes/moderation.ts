@@ -8,6 +8,7 @@ import {
 import type { Permission } from "@guardian/permissions";
 import { AppError, NotFoundError } from "@guardian/shared";
 import {
+  activeGuildId,
   clientIp,
   guard,
   handle,
@@ -253,7 +254,11 @@ const configSchema = z.object({ value: z.unknown() });
 /** `PUT /api/moderation/config` — `{ value }` */
 export function handleUpdateModerationConfig(request: Request, deps: RouteDeps): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "moderation.manage_rules", mutation: true });
+    const guarded = await guard(request, deps, {
+      permission: "moderation.manage_rules",
+      feature: "moderation.automod",
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     const body = await readJson(request, configSchema);
     return json({
@@ -289,10 +294,13 @@ const ruleSchema = z.object({
 /** `GET /api/moderation/rules` */
 export function handleListRules(request: Request, deps: RouteDeps): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "moderation.view" });
+    const guarded = await guard(request, deps, {
+      permission: "moderation.view",
+      feature: "moderation.automod",
+    });
     if (isResponse(guarded)) return guarded;
     return json({
-      items: await listAutomodRules(deps.services.database.db, deps.services.config.discordGuildId),
+      items: await listAutomodRules(deps.services.database.db, activeGuildId(guarded, deps.services)),
     });
   });
 }
@@ -300,11 +308,15 @@ export function handleListRules(request: Request, deps: RouteDeps): Promise<Resp
 /** `POST /api/moderation/rules` */
 export function handleCreateRule(request: Request, deps: RouteDeps): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "moderation.manage_rules", mutation: true });
+    const guarded = await guard(request, deps, {
+      permission: "moderation.manage_rules",
+      feature: "moderation.automod",
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     const body = await readJson(request, ruleSchema);
     const rule = await createAutomodRule(deps.services.database.db, {
-      guildId: deps.services.config.discordGuildId,
+      guildId: activeGuildId(guarded, deps.services),
       ...body,
       timeoutSeconds: body.timeoutSeconds ?? null,
     });
@@ -323,7 +335,11 @@ const rulePatchSchema = z.object({
 /** `PATCH /api/moderation/rules/[id]` */
 export function handleUpdateRule(request: Request, deps: RouteDeps, id: string): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "moderation.manage_rules", mutation: true });
+    const guarded = await guard(request, deps, {
+      permission: "moderation.manage_rules",
+      feature: "moderation.automod",
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     const ruleId = parseUuid(id);
     const body = await readJson(request, rulePatchSchema);
@@ -336,7 +352,11 @@ export function handleUpdateRule(request: Request, deps: RouteDeps, id: string):
 /** `DELETE /api/moderation/rules/[id]` */
 export function handleDeleteRule(request: Request, deps: RouteDeps, id: string): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "moderation.manage_rules", mutation: true });
+    const guarded = await guard(request, deps, {
+      permission: "moderation.manage_rules",
+      feature: "moderation.automod",
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     const ruleId = parseUuid(id);
     if (!(await deleteAutomodRule(deps.services.database.db, ruleId)))

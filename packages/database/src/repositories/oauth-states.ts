@@ -6,7 +6,7 @@ export type OAuthStateRow = typeof oauthStates.$inferSelect;
 
 export interface CreateOAuthStateInput {
   stateHash: string;
-  purpose: "dashboard_login" | "verification";
+  purpose: "dashboard_login" | "verification" | "bot_install" | "guild_sync";
   redirectPath?: string | null;
   verificationSessionId?: string | null;
   ipAddress?: string | null;

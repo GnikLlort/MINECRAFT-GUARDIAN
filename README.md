@@ -1,8 +1,16 @@
 # Minecraft Guardian
 
 Discord community management, anti-bot security and Minecraft server
-monitoring for a single Discord server, with a web dashboard for staff and a
-verification page for members.
+monitoring for **many Discord servers from one deployment**, with a web
+dashboard, a per-server server switcher, a public "Add to Discord" install
+flow, plan entitlements and a platform-owner console.
+
+Every Discord server that installs the bot becomes a tenant. All
+tenant-owned rows carry a tenant id, every request runs inside a tenant scope
+derived from the signed-in session, and the database additionally enforces
+row-level security for any connection other than the application. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#3-tenancy) and the delivery report
+in [docs/MULTI_TENANT_REPORT.md](docs/MULTI_TENANT_REPORT.md).
 
 | Part             | What it does                                                                                                                         |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
@@ -17,19 +25,31 @@ version and protocol notes are in
 
 ## Requirements
 
-- A Linux host with Docker Engine and Docker Compose v2
+- Ubuntu 24.04 LTS (22.04 works), systemd, no container runtime required
+- Node.js 24 LTS and pnpm 12.26
+- PostgreSQL 16, 17 or 18
 - A domain name that resolves to the host, with ports 80 and 443 reachable
-- A Discord application and a Cloudflare Turnstile widget
+- A Discord application and, optionally, a Cloudflare Turnstile widget
   ([docs/DISCORD_SETUP.md](docs/DISCORD_SETUP.md))
-- Node.js 22.12 or newer and pnpm 12 only for local development
 
 ## Deploy
 
+The supported deployment is native: Node.js, PostgreSQL, systemd units and a
+reverse proxy. The step-by-step guide, including the one-command migration of
+a pre-multi-tenant installation, is
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). The short version:
+
 ```sh
-git clone https://github.com/GnikLlort/MINECRAFT-GUARDIAN.git
-cd MINECRAFT-GUARDIAN
-cp .env.example .env
+sudo -u guardian git clone https://github.com/GnikLlort/MINECRAFT-GUARDIAN.git /opt/guardian
+sudo -u guardian cp /opt/guardian/.env.example /opt/guardian/.env
+sudo -u guardian bash -lc 'cd /opt/guardian && pnpm install --frozen-lockfile && pnpm --filter @guardian/dashboard build'
+sudo systemctl start guardian-migrate guardian-owner
+sudo systemctl enable --now guardian-bot guardian-worker guardian-dashboard
 ```
+
+The Docker files under `infrastructure/docker/` still build the same three
+processes, but Docker is not required and is not what the deployment guide
+describes.
 
 Fill in `.env`; [docs/DISCORD_SETUP.md](docs/DISCORD_SETUP.md) explains where the
 Discord and Turnstile values come from. Three values are generated:
@@ -40,7 +60,7 @@ openssl rand -base64 48  # SESSION_SECRET
 openssl rand -base64 32  # BACKUP_ENCRYPTION_KEY
 ```
 
-Then build and start everything:
+With Docker instead:
 
 ```sh
 COMPOSE="docker compose --env-file .env -f infrastructure/docker/compose.yaml"
@@ -50,29 +70,27 @@ $COMPOSE up -d --build
 On the first start PostgreSQL initialises its volume, `migrate` applies the
 schema and exits, and the bot, the worker and the dashboard start. The
 dashboard is served at `https://<APP_HOSTNAME>`; sign in with the Discord
-account named by `OWNER_DISCORD_ID`.
-
-`--env-file .env` is required: it is how Compose passes `APP_HOSTNAME` to the
-proxy without copying the secrets in `.env` into that container.
+account named by `OWNER_DISCORD_ID`, then add servers with **Add to Discord**
+on `/servers`.
 
 ## Configuration
 
 `.env.example` lists every variable with a comment. The ones that shape the
 deployment:
 
-| Variable                  | Notes                                                                               |
-| ------------------------- | ----------------------------------------------------------------------------------- |
-| `APP_URL`, `APP_HOSTNAME` | Public origin; the two must agree. Caddy requests a certificate for `APP_HOSTNAME`. |
-| `DATABASE_URL`            | Must use the same role, database and password as the `POSTGRES_*` variables.        |
-| `OWNER_DISCORD_ID`        | Immutable owner: the only account that can grant or revoke administrator rights.    |
-| `BACKUP_ENCRYPTION_KEY`   | Without it a backup cannot be restored. Keep a copy outside the host.               |
-| `TRUST_PROXY_HOPS`        | Number of proxies in front of the dashboard; 1 for this deployment.                 |
+| Variable                  | Notes                                                                                                             |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `APP_URL`, `APP_HOSTNAME` | Public origin; the two must agree. Caddy requests a certificate for `APP_HOSTNAME`.                               |
+| `DATABASE_URL`            | Must use the same role, database and password as the `POSTGRES_*` variables.                                      |
+| `OWNER_DISCORD_ID`        | Immutable platform owner: the only account that can open the read-only platform console. It is not a tenant role. |
+| `DISCORD_GUILD_ID`        | Optional. Only fills in the guild of a legacy single-server installation.                                         |
+| `BACKUP_ENCRYPTION_KEY`   | Without it a backup cannot be restored. Keep a copy outside the host.                                             |
+| `TRUST_PROXY_HOPS`        | Number of proxies in front of the dashboard; 1 for this deployment.                                               |
 
 ## Operations
 
-```sh
-COMPOSE="docker compose --env-file .env -f infrastructure/docker/compose.yaml"
-```
+The systemd commands are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#9-operations).
+With Docker:
 
 | Task                    | Command                                                                                  |
 | ----------------------- | ---------------------------------------------------------------------------------------- |
@@ -103,8 +121,8 @@ create, verify and prune backups on demand; see
   notifications need and links them, after a plan you review and confirm.
   Nothing is created before confirmation and nothing is deleted.
 
-The bot needs the *View Channels*, *Send Messages*, *Embed Links*, *Read
-Message History*, *Manage Channels* and *Manage Roles* permissions. An
+The bot needs the _View Channels_, _Send Messages_, _Embed Links_, _Read
+Message History_, _Manage Channels_ and _Manage Roles_ permissions. An
 installation that predates these pages only needs the migrations
 (`pnpm db:migrate`) and a restart of the worker, the dashboard and the bot;
 existing settings keep working until a category is configured.
@@ -142,11 +160,20 @@ tests/           unit, integration, protocol and domain tests
 
 ## Verification status
 
-- Type-checks, the full test suite and the production dashboard build pass on
-  Node 22 against PostgreSQL 18.7.
+- Type-checks, 190 unit tests, 333 integration tests and the production
+  dashboard build pass on Node 22.22.3 against PostgreSQL 18.7
+  (`pnpm typecheck`, `pnpm test:all`, `pnpm --filter @guardian/dashboard
+build`). The runtime target is Node 24 and the code uses no API newer than
+  Node 22.
+- `prettier --check .` is **not** clean on this tree (151 files, most of them
+  untouched by this change); the repository has no ESLint configuration, so
+  there is no separate lint gate to run.
 - No container image was built: the development sandbox has no Docker. The
   Dockerfile stages were reproduced on the host instead (dependency installs,
   every entry point, the dashboard build and its standalone server).
+- The systemd units in `infrastructure/systemd/` are packaged and documented
+  but were not started on a VPS from this environment; see the "implemented,
+  not live-tested" section of the report.
 - No live Discord, Turnstile or Minecraft server was reachable from the
   sandbox. Those paths are covered by tests with fakes and protocol-level
   mock servers.

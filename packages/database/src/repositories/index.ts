@@ -9,3 +9,4 @@ export * from "./moderation.js";
 export * from "./notifications.js";
 export * from "./security.js";
 export * from "./users.js";
+export * from "./tenants.js";

@@ -5,20 +5,34 @@ import {
   createOAuthState,
   createSession,
   findActiveSessionByTokenHash,
+  getTenantByGuildId,
+  getTenantMember,
+  isLegacySingleTenant,
+  listTenants as listAllTenants,
   getUserByDiscordId,
   listActiveSessionsForDiscordId,
+  listTenantMembershipsForUser,
   markUserLogin,
   revokeSession,
   revokeSessionsForDiscordId,
+  setSessionTenant,
+  updateTenant,
   upsertDiscordUser,
+  upsertTenantMember,
   writeAuditLog,
   type AppRole,
   type Database,
   type SessionRow,
+  type TenantRow,
   type UserRow,
 } from "@guardian/database";
 import type { DiscordOAuthClient } from "@guardian/discord";
-import { AuthorizationService, type Permission } from "@guardian/permissions";
+import {
+  AuthorizationService,
+  TENANT_ROLE_PERMISSIONS,
+  type Permission,
+  type TenantRole,
+} from "@guardian/permissions";
 import { ForbiddenError, UnauthorizedError, ValidationError, type Logger } from "@guardian/shared";
 
 /** Permission every dashboard page and API route requires at minimum. */
@@ -34,12 +48,37 @@ export interface AuthServiceOptions {
   sessionTtlMs: number;
 }
 
+export interface AccessibleTenant {
+  tenant: TenantRow;
+  /** Role in that tenant. Tenant access always requires a membership. */
+  role: TenantRole | null;
+  source: "membership";
+}
+
 export interface AuthenticatedSession {
   session: SessionRow;
   user: UserRow;
   roles: AppRole[];
   isOwner: boolean;
   permissions: Permission[];
+  /** Every tenant this account may open, most recently used first is not tracked here. */
+  tenants: AccessibleTenant[];
+}
+
+/** A session plus the tenant it is acting in for this request. */
+export interface TenantSession extends AuthenticatedSession {
+  tenant: TenantRow | null;
+  tenantRole: TenantRole | null;
+}
+
+const MANAGE_GUILD_BIT = 1n << 5n;
+
+function hasManageGuild(permissions: string): boolean {
+  try {
+    return (BigInt(permissions) & MANAGE_GUILD_BIT) === MANAGE_GUILD_BIT;
+  } catch {
+    return false;
+  }
 }
 
 export interface LoginResult {
@@ -150,21 +189,21 @@ export class AuthService {
 
     let token;
     let profile;
-    let member;
+    let guilds: Awaited<ReturnType<DiscordOAuthClient["getCurrentUserGuilds"]>> = [];
     try {
       token = await oauth.exchangeCode(input.code);
       profile = await oauth.getCurrentUser(token.accessToken);
-      member = await oauth.getCurrentGuildMember(token.accessToken, this.options.guildId);
+      guilds = await oauth.getCurrentUserGuilds(token.accessToken).catch((error: unknown) => {
+        // A user may decline the `guilds` scope; login still works and the
+        // server switcher then shows only explicitly granted memberships.
+        logger.warn({ err: error }, "Discord guild list unavailable during login");
+        return [];
+      });
     } catch (error) {
       await this.audit("auth.login", null, "failure", { reason: "oauth_error", stateId: stateRow.id });
       throw error;
     } finally {
       if (token) await oauth.revokeToken(token.accessToken);
-    }
-
-    if (!member) {
-      await this.audit("auth.login", profile.id, "failure", { reason: "not_a_member" });
-      throw new ForbiddenError("You must be a member of the Discord server to use the dashboard");
     }
 
     const user = await upsertDiscordUser(db, {
@@ -174,12 +213,15 @@ export class AuthService {
       avatarUrl: profile.avatarUrl,
     });
     const isOwner = profile.id === this.options.ownerDiscordId;
-    const permissions = await authz.getEffectivePermissions(profile.id);
-    const roles = await authz.getRoles(profile.id);
-    if (!isOwner && !permissions.includes(DASHBOARD_VIEW_PERMISSION)) {
-      await this.audit("auth.login", profile.id, "failure", { reason: "no_dashboard_access", roles });
-      throw new ForbiddenError("Dashboard access requires a staff role");
-    }
+    await this.syncGuildOwnership(profile.id, guilds);
+    const tenants = await this.listAccessibleTenants(profile.id);
+    const defaultTenant = tenants[0]?.tenant ?? null;
+    const permissions = defaultTenant
+      ? await authz.getEffectivePermissions(profile.id, defaultTenant.id)
+      : isOwner
+        ? [...(await authz.getEffectivePermissions(profile.id))]
+        : [];
+    const roles = defaultTenant ? await authz.getRoles(profile.id, defaultTenant.id) : [];
 
     const sessionToken = randomBytes(32).toString("base64url");
     const csrfToken = randomBytes(32).toString("base64url");
@@ -191,16 +233,22 @@ export class AuthService {
       ipAddress: input.ipAddress ?? null,
       userAgent: input.userAgent?.slice(0, 500) ?? null,
       ttlMs: this.options.sessionTtlMs,
+      tenantId: defaultTenant?.id ?? null,
     });
     await markUserLogin(db, profile.id);
-    await this.audit("auth.login", profile.id, "success", { sessionId: session.id, roles, isOwner });
+    await this.audit("auth.login", profile.id, "success", {
+      sessionId: session.id,
+      roles,
+      isOwner,
+      tenantCount: tenants.length,
+    });
 
     return {
       sessionToken,
       csrfToken,
       expiresAt: session.expiresAt,
       redirectPath: sanitizeRedirectPath(stateRow.redirectPath),
-      session: { session, user, roles, isOwner, permissions },
+      session: { session, user, roles, isOwner, permissions, tenants },
     };
   }
 
@@ -308,8 +356,14 @@ export class AuthService {
       throw new ValidationError("discordId must be a Discord snowflake");
     const { db, authz } = this.options;
     const isOwner = input.discordId === this.options.ownerDiscordId;
-    const permissions = await authz.getEffectivePermissions(input.discordId);
-    if (!isOwner && !permissions.includes(DASHBOARD_VIEW_PERMISSION)) {
+    const tenants = await this.listAccessibleTenants(input.discordId);
+    const defaultTenant = tenants[0]?.tenant ?? null;
+    const permissions = defaultTenant
+      ? await authz.getEffectivePermissions(input.discordId, defaultTenant.id)
+      : isOwner
+        ? await authz.getEffectivePermissions(input.discordId)
+        : [];
+    if (!isOwner && !permissions.includes(DASHBOARD_VIEW_PERMISSION) && tenants.length === 0) {
       await this.audit("auth.dev_login", input.discordId, "failure", { reason: "no_dashboard_access" });
       throw new ForbiddenError("Dashboard access requires a staff role");
     }
@@ -324,6 +378,7 @@ export class AuthService {
       ipAddress: input.ipAddress ?? null,
       userAgent: input.userAgent?.slice(0, 500) ?? null,
       ttlMs: this.options.sessionTtlMs,
+      tenantId: defaultTenant?.id ?? null,
     });
     await markUserLogin(db, input.discordId);
     await this.audit("auth.dev_login", input.discordId, "success", { sessionId: session.id, isOwner });
@@ -332,7 +387,112 @@ export class AuthService {
       csrfToken,
       expiresAt: session.expiresAt,
       redirectPath: "/",
-      session: { session, user, roles: await authz.getRoles(input.discordId), isOwner, permissions },
+      session: {
+        session,
+        user,
+        roles: defaultTenant ? await authz.getRoles(input.discordId, defaultTenant.id) : [],
+        isOwner,
+        permissions,
+        tenants,
+      },
+    };
+  }
+
+  /**
+   * Makes the Discord guild owner a TENANT_OWNER and keeps the tenant's copy of
+   * the guild profile current. Ownership is the only role Discord itself can
+   * prove, so it is the only membership granted automatically.
+   */
+  private async syncGuildOwnership(
+    discordId: string,
+    guilds: Awaited<ReturnType<DiscordOAuthClient["getCurrentUserGuilds"]>>,
+  ): Promise<void> {
+    for (const guild of guilds) {
+      const tenant = await getTenantByGuildId(this.options.db, guild.id);
+      if (!tenant || tenant.status === "deleted") continue;
+      if (tenant.name !== guild.name || tenant.iconUrl !== guild.iconUrl) {
+        await updateTenant(this.options.db, tenant.id, { name: guild.name, iconUrl: guild.iconUrl });
+      }
+      const eligible =
+        guild.owner || (tenant.guildOwnerDiscordId === discordId && hasManageGuild(guild.permissions));
+      if (!eligible) continue;
+      const existing = await getTenantMember(this.options.db, tenant.id, discordId);
+      if (existing) continue;
+      await upsertTenantMember(this.options.db, {
+        tenantId: tenant.id,
+        discordId,
+        role: "TENANT_OWNER",
+        source: "discord_permission",
+        grantedBy: "discord",
+        reason: "Discord guild ownership",
+        verified: true,
+      });
+    }
+  }
+
+  /** Every tenant the account can open. The platform owner sees all of them. */
+  async listAccessibleTenants(discordId: string): Promise<AccessibleTenant[]> {
+    // Being the platform owner grants access to /platform, not to a tenant's
+    // dashboard. Tenant access always comes from a membership row, so the
+    // operator cannot read or act inside a customer's server.
+    const memberships = await listTenantMembershipsForUser(this.options.db, discordId);
+    const accessible = memberships
+      .filter((row) => row.tenant.status !== "deleted")
+      .map((row) => ({
+        tenant: row.tenant,
+        role: row.role as TenantRole,
+        source: "membership" as const,
+      }));
+    if (accessible.length === 0 && (await isLegacySingleTenant(this.options.db))) {
+      // Legacy single-guild compatibility: staff roles live in application_roles
+      // and there is exactly one server. Migration 0004 normally creates the
+      // membership; this keeps an un-migrated installation usable.
+      const { items } = await listAllTenants(this.options.db, { pageSize: 10 });
+      const tenant = items.find((entry) => entry.guildId === this.options.guildId) ?? items[0] ?? null;
+      if (tenant) return [{ tenant, role: null, source: "membership" }];
+    }
+    return accessible;
+  }
+
+  /**
+   * Binds a session to one tenant after re-validating membership server side.
+   * `requestedTenantId` comes from the tenant cookie or the URL, never from a
+   * Discord guild id supplied by the browser.
+   */
+  async resolveTenant(
+    session: AuthenticatedSession,
+    requestedTenantId?: string | null,
+  ): Promise<TenantSession> {
+    const tenants =
+      session.tenants.length > 0 ? session.tenants : await this.listAccessibleTenants(session.user.discordId);
+    const selected =
+      (requestedTenantId ? tenants.find((entry) => entry.tenant.id === requestedTenantId) : undefined) ??
+      (session.session.tenantId
+        ? tenants.find((entry) => entry.tenant.id === session.session.tenantId)
+        : undefined) ??
+      tenants[0] ??
+      null;
+
+    if (!selected) {
+      return { ...session, tenants, tenant: null, tenantRole: null, permissions: [] };
+    }
+
+    const permissions = await this.options.authz.getEffectivePermissions(
+      session.user.discordId,
+      selected.tenant.id,
+    );
+    const roles = await this.options.authz.getRoles(session.user.discordId, selected.tenant.id);
+    if (selected.tenant.id !== session.session.tenantId) {
+      await setSessionTenant(this.options.db, session.session.id, selected.tenant.id).catch(() => undefined);
+    }
+    return {
+      ...session,
+      session: { ...session.session, tenantId: selected.tenant.id },
+      tenants,
+      tenant: selected.tenant,
+      tenantRole: selected.role ?? null,
+      roles,
+      permissions,
     };
   }
 
@@ -349,11 +509,18 @@ export class AuthService {
     const user = await getUserByDiscordId(db, session.discordId);
     if (!user || user.deletedAt) return null;
     const isOwner = session.discordId === this.options.ownerDiscordId;
-    const [roles, permissions] = await Promise.all([
-      authz.getRoles(session.discordId),
-      authz.getEffectivePermissions(session.discordId),
-    ]);
-    return { session, user, roles, isOwner, permissions };
+    const tenants = await this.listAccessibleTenants(session.discordId);
+    const activeTenantId =
+      tenants.find((entry) => entry.tenant.id === session.tenantId)?.tenant.id ??
+      tenants[0]?.tenant.id ??
+      null;
+    const [roles, permissions] = activeTenantId
+      ? await Promise.all([
+          authz.getRoles(session.discordId, activeTenantId),
+          authz.getEffectivePermissions(session.discordId, activeTenantId),
+        ])
+      : [[], isOwner ? await authz.getEffectivePermissions(session.discordId) : []];
+    return { session, user, roles, isOwner, permissions, tenants };
   }
 
   async requireSession(sessionToken: string | null | undefined): Promise<AuthenticatedSession> {
@@ -362,10 +529,15 @@ export class AuthService {
     return session;
   }
 
-  /** Throws unless the session holds `permission` (the owner always does). */
+  /** Throws unless the session holds `permission` (the platform owner always does). */
   requirePermission(session: AuthenticatedSession, permission: Permission): void {
-    if (session.isOwner || session.permissions.includes(permission)) return;
+    if (session.permissions.includes(permission)) return;
     throw new ForbiddenError("You do not have permission to perform this action");
+  }
+
+  /** Tenant role → permissions, without a database round trip. */
+  static permissionsForTenantRole(role: TenantRole): readonly Permission[] {
+    return TENANT_ROLE_PERMISSIONS[role];
   }
 
   /** Throws unless the request carries the session's CSRF token. */

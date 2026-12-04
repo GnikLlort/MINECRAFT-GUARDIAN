@@ -3,7 +3,7 @@ import { ActionButton } from "@/components/ActionButton";
 import { NewServerForm } from "@/components/NewServerForm";
 import { Badge, Card, Denied, Empty, Mono, PageHeader, Stat, Table, Td, Th, statusTone } from "@/components/ui";
 import { formatDate, formatNumber, formatPercent } from "@/lib/format";
-import { can, requirePageSession } from "@/server/page";
+import { can, requirePageSession, isTenantOwner } from "@/server/page";
 
 export const dynamic = "force-dynamic";
 
@@ -17,7 +17,7 @@ export default async function MinecraftPage() {
   ]);
   const uptimeById = new Map(metrics.servers.map((server) => [server.id, server]));
   const nameById = new Map(servers.items.map((server) => [server.id, server.name]));
-  const isOwner = session.isOwner;
+  const isOwner = isTenantOwner(session);
   const now = Date.now();
 
   return (

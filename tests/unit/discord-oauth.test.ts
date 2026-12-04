@@ -52,7 +52,7 @@ describe("getAuthorizationUrl", () => {
     expect(url.searchParams.get("redirect_uri")).toBe(REDIRECT);
     expect(url.searchParams.get("response_type")).toBe("code");
     expect(url.searchParams.get("scope")).toBe(DISCORD_OAUTH_SCOPES.join(" "));
-    expect(url.searchParams.get("scope")).toBe("identify guilds.members.read");
+    expect(url.searchParams.get("scope")).toBe("identify guilds guilds.members.read");
     expect(url.searchParams.get("state")).toBe("state-value-1234567890");
   });
 

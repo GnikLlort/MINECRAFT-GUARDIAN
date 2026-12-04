@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { optionalTenantRef } from "./tenant.js";
 import {
   boolean,
   index,
@@ -27,7 +28,12 @@ export const appRoleEnum = pgEnum("app_role", [
 
 export const permissionEffectEnum = pgEnum("permission_effect", ["allow", "deny"]);
 
-export const oauthPurposeEnum = pgEnum("oauth_purpose", ["dashboard_login", "verification"]);
+export const oauthPurposeEnum = pgEnum("oauth_purpose", [
+  "dashboard_login",
+  "verification",
+  "bot_install",
+  "guild_sync",
+]);
 
 /* -------------------------------------------------------------------------- */
 /* Guild + settings                                                            */
@@ -100,6 +106,8 @@ export const dashboardSessions = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     discordId: text("discord_id").notNull(),
+    /** The tenant the session currently has selected. Re-validated per request. */
+    tenantId: optionalTenantRef(),
     csrfToken: text("csrf_token").notNull(),
     ipAddress: text("ip_address"),
     userAgent: text("user_agent"),
@@ -149,6 +157,8 @@ export const applicationRoles = pgTable(
   "application_roles",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    /** NULL only for platform staff roles; tenant roles always carry a tenant. */
+    tenantId: optionalTenantRef(),
     discordId: text("discord_id").notNull(),
     role: appRoleEnum("role").notNull(),
     assignedBy: text("assigned_by").notNull(),
@@ -159,7 +169,7 @@ export const applicationRoles = pgTable(
   },
   (table) => [
     uniqueIndex("application_roles_active_uniq")
-      .on(table.discordId, table.role)
+      .on(table.tenantId, table.discordId, table.role)
       .where(sql`${table.revokedAt} IS NULL`),
     index("application_roles_discord_idx").on(table.discordId),
   ],
@@ -172,6 +182,7 @@ export const permissionAssignments = pgTable(
   "permission_assignments",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: optionalTenantRef(),
     discordId: text("discord_id").notNull(),
     permission: text("permission").notNull(),
     effect: permissionEffectEnum("effect").notNull(),
@@ -184,7 +195,7 @@ export const permissionAssignments = pgTable(
   },
   (table) => [
     uniqueIndex("permission_assignments_active_uniq")
-      .on(table.discordId, table.permission)
+      .on(table.tenantId, table.discordId, table.permission)
       .where(sql`${table.revokedAt} IS NULL`),
     index("permission_assignments_discord_idx").on(table.discordId),
   ],

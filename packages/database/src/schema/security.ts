@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { tenantRef } from "./tenant.js";
 import {
   boolean,
   index,
@@ -84,8 +85,9 @@ export const memberVerification = pgTable(
   "member_verification",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
-    discordId: text("discord_id").notNull().unique(),
+    discordId: text("discord_id").notNull(),
     status: verificationStatusEnum("status").notNull().default("pending"),
     joinedAt: timestamp("joined_at", { withTimezone: true }).notNull(),
     accountCreatedAt: timestamp("account_created_at", { withTimezone: true }).notNull(),
@@ -102,7 +104,11 @@ export const memberVerification = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index("member_verification_status_idx").on(table.status)],
+  (table) => [
+    uniqueIndex("member_verification_discord_uniq").on(table.tenantId, table.discordId),
+    index("member_verification_status_idx").on(table.status),
+    index("member_verification_tenant_idx").on(table.tenantId, table.status),
+  ],
 );
 
 /** A single verification link sent to a member. Tokens are stored hashed. */
@@ -110,6 +116,7 @@ export const verificationSessions = pgTable(
   "verification_sessions",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     verificationId: uuid("verification_id")
       .notNull()
       .references(() => memberVerification.id, { onDelete: "cascade" }),
@@ -139,6 +146,7 @@ export const verificationAttempts = pgTable(
   "verification_attempts",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     sessionId: uuid("session_id")
       .notNull()
       .references(() => verificationSessions.id, { onDelete: "cascade" }),
@@ -170,6 +178,7 @@ export const riskAssessments = pgTable(
   "risk_assessments",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     discordId: text("discord_id").notNull(),
     context: text("context").notNull(),
     score: integer("score").notNull(),
@@ -191,6 +200,7 @@ export const securityEvents = pgTable(
   "security_events",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     type: text("type").notNull(),
     severity: securitySeverityEnum("severity").notNull(),
@@ -213,6 +223,7 @@ export const quarantineRecords = pgTable(
   "quarantine_records",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     discordId: text("discord_id").notNull(),
     reason: text("reason").notNull(),
     riskAssessmentId: uuid("risk_assessment_id").references(() => riskAssessments.id, {
@@ -229,7 +240,7 @@ export const quarantineRecords = pgTable(
   },
   (table) => [
     uniqueIndex("quarantine_active_uniq")
-      .on(table.discordId)
+      .on(table.tenantId, table.discordId)
       .where(sql`${table.status} = 'active'`),
     index("quarantine_status_idx").on(table.status),
   ],
@@ -243,6 +254,7 @@ export const raidIncidents = pgTable(
   "raid_incidents",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     type: raidTypeEnum("type").notNull(),
     status: raidStatusEnum("status").notNull().default("active"),
@@ -268,6 +280,7 @@ export const lockdownSnapshots = pgTable(
   "lockdown_snapshots",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     raidIncidentId: uuid("raid_incident_id").references(() => raidIncidents.id, { onDelete: "set null" }),
     status: lockdownStatusEnum("status").notNull().default("active"),

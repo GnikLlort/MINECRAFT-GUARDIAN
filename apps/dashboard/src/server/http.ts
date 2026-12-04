@@ -1,13 +1,24 @@
-import { CSRF_HEADER_NAME, CSRF_COOKIE_NAME, SESSION_COOKIE_NAME } from "@guardian/config";
-import type { Permission } from "@guardian/permissions";
+import {
+  CSRF_HEADER_NAME,
+  CSRF_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  TENANT_COOKIE_NAME,
+} from "@guardian/config";
+import type { FeatureKey, Permission } from "@guardian/permissions";
+import { currentGuildId } from "@guardian/database";
 import { AppError, toPublicError } from "@guardian/shared";
 import { z } from "zod";
-import type { AuthenticatedSession } from "./auth.js";
-import { assertSameOrigin, getClientIp, readCsrfHeader, readSessionCookie } from "./request.js";
+import type { TenantSession } from "./auth.js";
+import { assertSameOrigin, getClientIp, readCookie, readCsrfHeader, readSessionCookie } from "./request.js";
 import type { Services } from "./context.js";
 
 export interface RouteDeps {
   services: Services;
+  /**
+   * Resolved by `withServices`. Direct handler calls (tests, internal tools)
+   * may omit it; `guard` then authenticates from the request cookies.
+   */
+  session?: TenantSession | null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -101,11 +112,20 @@ export function withCookies(response: Response, cookies: string[]): Response {
 
 export interface GuardOptions {
   permission?: Permission;
+  /**
+   * False for routes that must work before a server is selected (server list,
+   * onboarding, install). Tenant-owned repository calls still fail closed.
+   */
+  tenantOptional?: boolean;
+  /** Only the immutable platform owner may call the handler. */
+  platformOnly?: boolean;
+  /** Plan feature that must be enabled for the active tenant. */
+  feature?: FeatureKey;
   /** State-changing methods always require the CSRF token and a same-origin `Origin`. */
   mutation?: boolean;
   /** Extra permissions; the caller needs at least one. */
   anyOf?: Permission[];
-  /** Only the configured owner may call the handler, whatever permissions they hold. */
+  /** Only the tenant owner (or the platform owner) may call the handler. */
   ownerOnly?: boolean;
 }
 
@@ -118,28 +138,70 @@ export async function guard(
   request: Request,
   deps: RouteDeps,
   options: GuardOptions = {},
-): Promise<AuthenticatedSession | Response> {
+): Promise<TenantSession | Response> {
   const { services } = deps;
-  const { auth, config } = services;
-  const session = await auth.authenticate(readSessionCookie(request));
+  const { auth, config, entitlements } = services;
+  let session = deps.session ?? null;
+  if (!session) {
+    const authenticated = await auth.authenticate(readSessionCookie(request));
+    if (authenticated) {
+      session = await auth.resolveTenant(
+        authenticated,
+        readCookie(request.headers.get("cookie"), TENANT_COOKIE_NAME),
+      );
+    }
+  }
   if (!session)
     return json({ error: { code: "UNAUTHORIZED", message: "Authentication required" } }, { status: 401 });
-  if (!session.isOwner && !session.permissions.includes("dashboard.view")) {
+  // A signed-in account with no tenant may still use the server list and the
+  // install flow; everything inside a tenant needs that tenant's permission.
+  if (session.tenant && !session.permissions.includes("dashboard.view")) {
     return json(
-      { error: { code: "FORBIDDEN", message: "Dashboard access requires a staff role" } },
+      { error: { code: "FORBIDDEN", message: "Dashboard access requires a server role" } },
       { status: 403 },
     );
   }
-  if (options.ownerOnly && !session.isOwner) {
+  if (options.platformOnly && !session.isOwner) {
+    return json(
+      { error: { code: "FORBIDDEN", message: "Only the platform owner can perform this action" } },
+      { status: 403 },
+    );
+  }
+  if (options.ownerOnly && session.tenantRole !== "TENANT_OWNER") {
     return json(
       { error: { code: "FORBIDDEN", message: "Only the server owner can perform this action" } },
       { status: 403 },
     );
   }
+  if (!options.tenantOptional && !session.tenant) {
+    return json(
+      {
+        error: {
+          code: "TENANT_REQUIRED",
+          message: "Select a Discord server first, or add Guardian to a server you manage",
+        },
+      },
+      { status: 409 },
+    );
+  }
+  if (session.tenant) {
+    if (session.tenant.status === "suspended") {
+      return json(
+        { error: { code: "FORBIDDEN", message: "This server is suspended. Contact the platform owner." } },
+        { status: 403 },
+      );
+    }
+    if (options.feature && !(await entitlements.hasFeature(session.tenant.id, options.feature))) {
+      throw new AppError("FORBIDDEN", "This feature is not included in the server's plan", {
+        statusCode: 402,
+        expose: true,
+        details: { feature: options.feature },
+      });
+    }
+  }
   if (options.permission) auth.requirePermission(session, options.permission);
   if (options.anyOf && options.anyOf.length > 0) {
-    const allowed =
-      session.isOwner || options.anyOf.some((permission) => session.permissions.includes(permission));
+    const allowed = options.anyOf.some((permission) => session.permissions.includes(permission));
     if (!allowed)
       throw new AppError("FORBIDDEN", "You do not have permission to perform this action", { expose: true });
   }
@@ -148,6 +210,16 @@ export async function guard(
     auth.verifyCsrf(session, readCsrfHeader(request));
   }
   return session;
+}
+
+/**
+ * The Discord guild of the tenant the request acts on. The session is
+ * authoritative; the ambient tenant scope is the fallback for handlers that
+ * resolve the tenant themselves, and DISCORD_GUILD_ID only for a legacy
+ * single-server installation.
+ */
+export function activeGuildId(session: TenantSession | null, services: Services): string {
+  return session?.tenant?.guildId ?? currentGuildId() ?? services.config.discordGuildId;
 }
 
 export function isResponse(value: unknown): value is Response {

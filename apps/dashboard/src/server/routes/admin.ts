@@ -252,7 +252,7 @@ export function handleRevokeSessions(request: Request, deps: RouteDeps): Promise
     const body = await readJson(request, revokeSchema);
     const actorId = guarded.session.discordId;
     const isSelf = body.discordId === undefined || body.discordId === actorId;
-    if (!isSelf && !guarded.isOwner && !guarded.permissions.includes("administrators.manage")) {
+    if (!isSelf && !guarded.permissions.includes("administrators.manage")) {
       throw new AppError("FORBIDDEN", "You may only revoke your own sessions", { expose: true });
     }
     if (body.sessionId) {
@@ -270,7 +270,9 @@ export function handleRevokeSessions(request: Request, deps: RouteDeps): Promise
 /** `GET /api/admin/backups` — records and the files present on disk. */
 export function handleListBackups(request: Request, deps: RouteDeps): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "backups.manage" });
+    // Backups snapshot the whole cluster, so they stay a platform-operator
+    // capability and never become a tenant permission.
+    const guarded = await guard(request, deps, { platformOnly: true });
     if (isResponse(guarded)) return guarded;
     const { database, config } = deps.services;
     const db = database.db;
@@ -295,7 +297,7 @@ const backupActionSchema = z.object({
  */
 export function handleBackupAction(request: Request, deps: RouteDeps): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "backups.manage", mutation: true });
+    const guarded = await guard(request, deps, { platformOnly: true, mutation: true });
     if (isResponse(guarded)) return guarded;
     const body = await readJson(request, backupActionSchema);
     const { database, config, logger } = deps.services;

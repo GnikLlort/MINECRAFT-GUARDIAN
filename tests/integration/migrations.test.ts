@@ -23,6 +23,9 @@ describe("database migrations", () => {
       "level_profiles", "economy_accounts", "economy_transactions", "achievements", "starboard_entries",
       "audit_logs", "scheduled_jobs", "backups", "system_health",
       "notification_routes", "channel_setup_operations", "managed_channels",
+      "tenants", "tenant_members", "tenant_settings", "tenant_subscriptions",
+      "tenant_feature_entitlements", "tenant_audit_logs", "tenant_integrations",
+      "plans", "plan_entitlements",
     ];
     const result = await db.handle.pool.query<{ tablename: string }>(
       "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
@@ -36,7 +39,7 @@ describe("database migrations", () => {
     const result = await db.handle.pool.query<{ count: string }>(
       "SELECT count(*)::text AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(Number(result.rows[0]?.count)).toBe(4);
+    expect(Number(result.rows[0]?.count)).toBe(6);
   });
 
   it("uses UUID primary keys and text snowflakes", async () => {

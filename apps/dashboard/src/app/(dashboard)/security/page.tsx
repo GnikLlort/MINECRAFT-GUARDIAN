@@ -3,7 +3,7 @@ import type { SecuritySettingName } from "@guardian/security";
 import { ActionButton } from "@/components/ActionButton";
 import { Badge, Card, Denied, Empty, Mono, PageHeader, Table, Td, Th, statusTone } from "@/components/ui";
 import { formatDate } from "@/lib/format";
-import { can, requirePageSession } from "@/server/page";
+import { can, isTenantOwner, requirePageSession } from "@/server/page";
 
 export const dynamic = "force-dynamic";
 
@@ -13,8 +13,8 @@ export default async function SecurityPage() {
   const { services, session } = await requirePageSession("/security");
   if (!can(session, "security.view")) return <Denied />;
   const db = services.database.db;
-  const guildId = services.config.discordGuildId;
-  const isOwner = session.session.discordId === services.config.ownerDiscordId;
+  const guildId = session.tenant?.guildId ?? services.config.discordGuildId;
+  const isOwner = isTenantOwner(session);
 
   const [settings, lockdown, raids, quarantine, events] = await Promise.all([
     Promise.all(SETTINGS.map(async (name) => [name, await services.security.get(name)] as const)),

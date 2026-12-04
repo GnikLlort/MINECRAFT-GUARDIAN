@@ -1,15 +1,16 @@
 import { EconomyService, EngagementService, GiveawayService, TicketService } from "@guardian/community";
 import { loadDashboardConfig, loadDotEnv, type DashboardConfig } from "@guardian/config";
-import { SettingsRepository, createDatabase, type DatabaseHandle } from "@guardian/database";
+import { SettingsRepository, createDatabase, currentGuildId, type DatabaseHandle } from "@guardian/database";
 import { DiscordOAuthClient, DiscordRestGateway } from "@guardian/discord";
 import { AnalyticsService } from "@guardian/analytics";
 import { MinecraftMonitor } from "@guardian/minecraft";
 import { AutomodService, ModerationService } from "@guardian/moderation";
 import { ChannelDirectory, NotificationRouter, NotificationService, ServerSetupService } from "@guardian/notifications";
-import { AuthorizationService, bootstrapOwner } from "@guardian/permissions";
+import { AuthorizationService, EntitlementService, bootstrapOwner } from "@guardian/permissions";
 import { LockdownService, SecurityConfigService, VerificationService } from "@guardian/security";
 import { createLogger, type DiscordGateway, type Logger } from "@guardian/shared";
 import { AuthService } from "./auth.js";
+import { TenantInstallService } from "./install.js";
 
 /** Everything a Route Handler or a Server Component may need. */
 export interface Services {
@@ -20,6 +21,8 @@ export interface Services {
   oauth: DiscordOAuthClient;
   auth: AuthService;
   authz: AuthorizationService;
+  install: TenantInstallService;
+  entitlements: EntitlementService;
   settings: SettingsRepository;
   notifications: NotificationService;
   /** Routes every notification to the channel configured for its category. */
@@ -65,9 +68,16 @@ export function createServices(options: ServicesOptions): Services {
     options.database ??
     createDatabase({ connectionString: config.databaseUrl, max: 10, applicationName: "guardian-dashboard" });
   const db = database.db;
+  // One gateway serves every tenant. It resolves the guild from the active
+  // tenant scope at call time, falling back to DISCORD_GUILD_ID for a legacy
+  // single-server installation.
   const discord =
     options.discord ??
-    new DiscordRestGateway({ token: config.discordToken, guildId: config.discordGuildId, logger });
+    new DiscordRestGateway({
+      token: config.discordToken,
+      guildId: () => currentGuildId() ?? config.discordGuildId,
+      logger,
+    });
   const oauth =
     options.oauth ??
     new DiscordOAuthClient({
@@ -77,6 +87,14 @@ export function createServices(options: ServicesOptions): Services {
     });
   const settings = new SettingsRepository(db);
   const authz = new AuthorizationService(db, config.ownerDiscordId);
+  const entitlements = new EntitlementService(db);
+  const install = new TenantInstallService({
+    db,
+    botToken: config.discordToken,
+    clientId: config.discordClientId,
+    logger,
+    appUrl: config.appUrl,
+  });
   const notifications = new NotificationService(db, discord, logger);
   const dispatcher = new NotificationRouter({ db, notifications, logger });
   const channelDirectory = new ChannelDirectory({ db, discord, logger });
@@ -89,6 +107,7 @@ export function createServices(options: ServicesOptions): Services {
     dispatcher,
     logger,
     ownerDiscordId: config.ownerDiscordId,
+    isOwner: (discordId) => authz.isTenantOwner(discordId),
     publicBaseUrl: config.appUrl,
     turnstileSecretKey: config.turnstileSecretKey,
     expectedHostname: config.appHostname,
@@ -110,7 +129,7 @@ export function createServices(options: ServicesOptions): Services {
     discord,
     moderation,
     logger,
-    config.ownerDiscordId,
+    (discordId) => authz.isTenantOwner(discordId),
     config.discordGuildId,
     async (discordId) => (await authz.getHighestRank(discordId)) > 0,
     options.botUserId ?? "",
@@ -139,6 +158,8 @@ export function createServices(options: ServicesOptions): Services {
     oauth,
     auth,
     authz,
+    install,
+    entitlements,
     settings,
     notifications,
     dispatcher,

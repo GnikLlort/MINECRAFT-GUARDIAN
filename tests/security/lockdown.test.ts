@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { auditLogs, lockdownSnapshots, type Database } from "@guardian/database";
-import { LockdownConfigSchema, LockdownRestoreError, LockdownService, assertLockdownAllowed } from "@guardian/security";
-import { ForbiddenError, createLogger } from "@guardian/shared";
+import { LockdownConfigSchema, LockdownRestoreError, LockdownService } from "@guardian/security";
+import { createLogger } from "@guardian/shared";
 import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
 import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
@@ -46,7 +46,13 @@ function overwrite(channelId: string, targetId: string) {
 const sorted = (names: string[]): string[] => [...names].sort();
 
 function setupChannels(): void {
-  discord = new FakeDiscordGateway({ id: GUILD, name: "Test Guild", ownerId: OWNER, memberCount: 5, iconUrl: null });
+  discord = new FakeDiscordGateway({
+    id: GUILD,
+    name: "Test Guild",
+    ownerId: OWNER,
+    memberCount: 5,
+    iconUrl: null,
+  });
   discord.addChannel({
     id: GENERAL,
     name: "general",
@@ -65,7 +71,12 @@ function setupChannels(): void {
     overwrites: [{ id: GUILD, type: "role", allow: ["Connect"], deny: [] }],
   });
   discord.addChannel({ id: STAFF_CHAT, name: "staff-chat", type: 0 });
-  service = new LockdownService(db, discord, logger, new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }));
+  service = new LockdownService(
+    db,
+    discord,
+    logger,
+    new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
+  );
 }
 
 const config = LockdownConfigSchema.parse({
@@ -118,23 +129,44 @@ describe("lockdown activation", () => {
     expect(unverified?.deny).toEqual(expect.arrayContaining(DENIED));
 
     // Unrelated roles and non-text channels are untouched.
-    expect(overwrite(GENERAL, OTHER_ROLE)).toEqual({ id: OTHER_ROLE, type: "role", allow: ["SendMessages"], deny: [] });
+    expect(overwrite(GENERAL, OTHER_ROLE)).toEqual({
+      id: OTHER_ROLE,
+      type: "role",
+      allow: ["SendMessages"],
+      deny: [],
+    });
     expect(overwrite(VOICE, GUILD)).toEqual({ id: GUILD, type: "role", allow: ["Connect"], deny: [] });
     void sorted;
     expect(discord.callsTo("setChannelOverwrite").some((call) => call.args[0] === VOICE)).toBe(false);
 
-    const snapshot = await db.query.lockdownSnapshots.findFirst({ where: eq(lockdownSnapshots.guildId, GUILD) });
+    const snapshot = await db.query.lockdownSnapshots.findFirst({
+      where: eq(lockdownSnapshots.guildId, GUILD),
+    });
     expect(snapshot?.status).toBe("active");
     expect(snapshot?.overwrites).toHaveLength(12);
-    const generalEveryone = snapshot?.overwrites.find((entry) => entry.channelId === GENERAL && entry.targetId === GUILD);
-    expect(generalEveryone?.previous).toEqual({ exists: true, allow: ["ViewChannel"], deny: ["SendMessages"] });
+    const generalEveryone = snapshot?.overwrites.find(
+      (entry) => entry.channelId === GENERAL && entry.targetId === GUILD,
+    );
+    expect(generalEveryone?.previous).toEqual({
+      exists: true,
+      allow: ["ViewChannel"],
+      deny: ["SendMessages"],
+    });
 
-    const audit = await db.query.auditLogs.findFirst({ where: eq(auditLogs.action, "security.lockdown.activated") });
+    const audit = await db.query.auditLogs.findFirst({
+      where: eq(auditLogs.action, "security.lockdown.activated"),
+    });
     expect(audit?.result).toBe("success");
   });
 
   it("is idempotent while a lockdown is active", async () => {
-    await service.activate({ guildId: GUILD, reason: "first", actorId: OWNER, config, unverifiedRoleId: UNVERIFIED_ROLE });
+    await service.activate({
+      guildId: GUILD,
+      reason: "first",
+      actorId: OWNER,
+      config,
+      unverifiedRoleId: UNVERIFIED_ROLE,
+    });
     const callsAfterFirst = discord.callsTo("setChannelOverwrite").length;
     const again = await service.activate({
       guildId: GUILD,
@@ -161,16 +193,25 @@ describe("lockdown activation", () => {
     });
     expect(result.failed).toBe(12);
     expect(result.applied).toBe(0);
-    const snapshot = await db.query.lockdownSnapshots.findFirst({ where: eq(lockdownSnapshots.guildId, GUILD) });
+    const snapshot = await db.query.lockdownSnapshots.findFirst({
+      where: eq(lockdownSnapshots.guildId, GUILD),
+    });
     expect(snapshot?.status).toBe("active");
     expect(snapshot?.overwrites).toHaveLength(12);
-    const audit = await db.query.auditLogs.findFirst({ where: eq(auditLogs.action, "security.lockdown.activated") });
+    const audit = await db.query.auditLogs.findFirst({
+      where: eq(auditLogs.action, "security.lockdown.activated"),
+    });
     expect(audit?.result).toBe("failure");
   });
 
   it("only manages the configured channels when a list is given", async () => {
     const limited = LockdownConfigSchema.parse({ managedChannelIds: [GENERAL], exemptRoleIds: [] });
-    const result = await service.activate({ guildId: GUILD, reason: "limited", actorId: OWNER, config: limited });
+    const result = await service.activate({
+      guildId: GUILD,
+      reason: "limited",
+      actorId: OWNER,
+      config: limited,
+    });
     // One target (@everyone) on one channel; no exempt roles were configured.
     expect(result.applied).toBe(1);
     expect(overwrite(ANNOUNCEMENTS, GUILD)).toBeUndefined();
@@ -180,7 +221,13 @@ describe("lockdown activation", () => {
 
 describe("lockdown release", () => {
   it("restores the exact pre-lockdown permissions", async () => {
-    await service.activate({ guildId: GUILD, reason: "flood", actorId: OWNER, config, unverifiedRoleId: UNVERIFIED_ROLE });
+    await service.activate({
+      guildId: GUILD,
+      reason: "flood",
+      actorId: OWNER,
+      config,
+      unverifiedRoleId: UNVERIFIED_ROLE,
+    });
     const release = await service.release({ guildId: GUILD, actorId: OWNER, reason: "raid over" });
 
     expect(release.released).toBe(true);
@@ -196,12 +243,21 @@ describe("lockdown release", () => {
     expect(overwrite(GENERAL, UNVERIFIED_ROLE)).toBeUndefined();
     expect(discord.channels.get(ANNOUNCEMENTS)?.overwrites).toEqual([]);
     expect(discord.channels.get(FORUM)?.overwrites).toEqual([]);
-    expect(overwrite(GENERAL, OTHER_ROLE)).toEqual({ id: OTHER_ROLE, type: "role", allow: ["SendMessages"], deny: [] });
+    expect(overwrite(GENERAL, OTHER_ROLE)).toEqual({
+      id: OTHER_ROLE,
+      type: "role",
+      allow: ["SendMessages"],
+      deny: [],
+    });
 
-    const snapshot = await db.query.lockdownSnapshots.findFirst({ where: eq(lockdownSnapshots.guildId, GUILD) });
+    const snapshot = await db.query.lockdownSnapshots.findFirst({
+      where: eq(lockdownSnapshots.guildId, GUILD),
+    });
     expect(snapshot?.status).toBe("released");
     expect(snapshot?.releasedBy).toBe(OWNER);
-    const audit = await db.query.auditLogs.findFirst({ where: eq(auditLogs.action, "security.lockdown.released") });
+    const audit = await db.query.auditLogs.findFirst({
+      where: eq(auditLogs.action, "security.lockdown.released"),
+    });
     expect(audit?.result).toBe("success");
   });
 
@@ -211,12 +267,20 @@ describe("lockdown release", () => {
   });
 
   it("stays active when a restore fails and can be retried", async () => {
-    await service.activate({ guildId: GUILD, reason: "flood", actorId: OWNER, config, unverifiedRoleId: UNVERIFIED_ROLE });
+    await service.activate({
+      guildId: GUILD,
+      reason: "flood",
+      actorId: OWNER,
+      config,
+      unverifiedRoleId: UNVERIFIED_ROLE,
+    });
     discord.failures.set("setChannelOverwrite", new Error("Missing Permissions"));
-    await expect(service.release({ guildId: GUILD, actorId: OWNER, reason: "attempt 1" })).rejects.toBeInstanceOf(
-      LockdownRestoreError,
-    );
-    const active = await db.query.lockdownSnapshots.findFirst({ where: eq(lockdownSnapshots.guildId, GUILD) });
+    await expect(
+      service.release({ guildId: GUILD, actorId: OWNER, reason: "attempt 1" }),
+    ).rejects.toBeInstanceOf(LockdownRestoreError);
+    const active = await db.query.lockdownSnapshots.findFirst({
+      where: eq(lockdownSnapshots.guildId, GUILD),
+    });
     expect(active?.status).toBe("active");
     expect(active?.releasedAt).toBeNull();
 
@@ -232,17 +296,22 @@ describe("lockdown release", () => {
   });
 
   it("can be activated again after release", async () => {
-    await service.activate({ guildId: GUILD, reason: "one", actorId: OWNER, config, unverifiedRoleId: UNVERIFIED_ROLE });
+    await service.activate({
+      guildId: GUILD,
+      reason: "one",
+      actorId: OWNER,
+      config,
+      unverifiedRoleId: UNVERIFIED_ROLE,
+    });
     await service.release({ guildId: GUILD, actorId: OWNER, reason: "over" });
-    const second = await service.activate({ guildId: GUILD, reason: "two", actorId: OWNER, config, unverifiedRoleId: UNVERIFIED_ROLE });
+    const second = await service.activate({
+      guildId: GUILD,
+      reason: "two",
+      actorId: OWNER,
+      config,
+      unverifiedRoleId: UNVERIFIED_ROLE,
+    });
     expect(second.alreadyActive).toBe(false);
     expect(overwrite(GENERAL, GUILD)?.deny).toEqual(expect.arrayContaining(DENIED));
-  });
-});
-
-describe("lockdown authorisation", () => {
-  it("only lets the owner run the guard-protected action", () => {
-    expect(() => assertLockdownAllowed(OWNER, OWNER)).not.toThrow();
-    expect(() => assertLockdownAllowed(ADMIN, OWNER)).toThrow(ForbiddenError);
   });
 });

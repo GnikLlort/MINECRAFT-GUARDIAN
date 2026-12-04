@@ -68,7 +68,7 @@ export async function getOwnerStatus(db: Database, ownerDiscordId: string): Prom
  */
 export async function bootstrapOwner(
   db: Database,
-  input: { ownerDiscordId: string; discordGuildId: string },
+  input: { ownerDiscordId: string; discordGuildId?: string | null },
   options: BootstrapOptions,
 ): Promise<BootstrapResult> {
   const ownerId = assertOwnerId(input.ownerDiscordId);
@@ -77,7 +77,9 @@ export async function bootstrapOwner(
 
   try {
     const result = await db.transaction(async (tx) => {
-      await tx.insert(guildConfig).values({ guildId: input.discordGuildId }).onConflictDoNothing();
+      if (input.discordGuildId) {
+        await tx.insert(guildConfig).values({ guildId: input.discordGuildId }).onConflictDoNothing();
+      }
 
       const existing = await listDiscordIdsWithRole(tx, "OWNER");
       const transferredFrom = existing.filter((id) => id !== ownerId);
@@ -117,7 +119,7 @@ export async function bootstrapOwner(
           created,
           transferredFrom,
           ownersBefore: existing,
-          guildId: input.discordGuildId,
+          guildId: input.discordGuildId ?? null,
           reason,
         },
       });

@@ -181,7 +181,10 @@ describe("backup CLI", () => {
   it("creates, lists, verifies, restores and prunes a backup", async () => {
     await db.insert(dashboardSessions).values({
       tokenHash: "c".repeat(64),
-      userId: (await db.query.users.findFirst())?.id ?? (await db.insert(usersTable).values({ discordId: OWNER }).returning())[0]?.id ?? "",
+      userId:
+        (await db.query.users.findFirst())?.id ??
+        (await db.insert(usersTable).values({ discordId: OWNER }).returning())[0]?.id ??
+        "",
       discordId: OWNER,
       csrfToken: "csrf",
       expiresAt: new Date(Date.now() + 3_600_000),
@@ -190,17 +193,17 @@ describe("backup CLI", () => {
     const created = await backup(["create"]);
     expect(created.exitCode).toBe(0);
     expect(created.lines.join("\n")).toContain("Backup written:");
-    expect(created.lines.join("\n")).toContain("Tables    : 58");
-    expect(created.lines.join("\n")).toContain("Rows      : 2");
+    expect(created.lines.join("\n")).toContain("Tables    : 67");
+    expect(created.lines.join("\n")).toContain("Rows      : 23");
 
     const listed = await backup(["list"]);
     expect(listed.exitCode).toBe(0);
-    expect(listed.lines.join("\n")).toMatch(/guardian-\d{8}T\d{6}Z\.mgbak .* 58 tables/);
+    expect(listed.lines.join("\n")).toMatch(/guardian-\d{8}T\d{6}Z\.mgbak .* 67 tables/);
 
     const verified = await backup(["verify"]);
     expect(verified.exitCode).toBe(0);
     expect(verified.lines.join("\n")).toContain("OK  ");
-    expect(verified.lines.join("\n")).toContain("Rows      : 2");
+    expect(verified.lines.join("\n")).toContain("Rows      : 23");
 
     // The database changes after the backup.
     await db.delete(dashboardSessions);
@@ -219,9 +222,11 @@ describe("backup CLI", () => {
 
     const restored = await backup(["restore", fileName, "--confirm"]);
     expect(restored.exitCode).toBe(0);
-    expect(restored.lines.join("\n")).toContain("Restored 2 rows into 58 tables");
+    expect(restored.lines.join("\n")).toMatch(/Restored 23 rows into 67 tables/);
     expect((await db.select().from(dashboardSessions)).length).toBe(1);
-    const audit = await db.query.auditLogs.findFirst({ where: (table, { eq: equals }) => equals(table.action, "backup.restored") });
+    const audit = await db.query.auditLogs.findFirst({
+      where: (table, { eq: equals }) => equals(table.action, "backup.restored"),
+    });
     expect(audit?.actorType).toBe("console");
 
     // Thirty-one days later the default retention has passed.

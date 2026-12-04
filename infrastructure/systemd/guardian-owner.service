@@ -1,0 +1,20 @@
+[Unit]
+Description=Minecraft Guardian owner bootstrap (run once after the first migration)
+Documentation=file:/opt/guardian/docs/DEPLOYMENT.md
+After=network-online.target postgresql.service guardian-migrate.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+User=guardian
+Group=guardian
+WorkingDirectory=/opt/guardian
+EnvironmentFile=/etc/guardian/guardian.env
+Environment=NODE_ENV=production
+ExecStart=/usr/local/bin/pnpm bootstrap
+TimeoutStartSec=120
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

@@ -12,6 +12,7 @@ import {
   type ManagedOverwrite,
   type RiskSignal,
 } from "../schema/security.js";
+import { requireTenantId } from "../tenant-scope.js";
 
 /* -------------------------------------------------------------------------- */
 /* Member verification                                                         */
@@ -47,9 +48,11 @@ export async function upsertMemberVerification(
   db: DbExecutor,
   input: UpsertMemberVerificationInput,
 ): Promise<MemberVerificationRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(memberVerification)
     .values({
+      tenantId,
       guildId: input.guildId,
       discordId: input.discordId,
       joinedAt: input.joinedAt,
@@ -68,7 +71,7 @@ export async function upsertMemberVerification(
       updatedAt: new Date(),
     })
     .onConflictDoUpdate({
-      target: memberVerification.discordId,
+      target: [memberVerification.tenantId, memberVerification.discordId],
       set: {
         joinedAt: input.joinedAt,
         accountCreatedAt: input.accountCreatedAt,
@@ -96,7 +99,12 @@ export async function getMemberVerification(
   db: DbExecutor,
   discordId: string,
 ): Promise<MemberVerificationRow | null> {
-  return (await db.query.memberVerification.findFirst({ where: eq(memberVerification.discordId, discordId) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.memberVerification.findFirst({
+      where: and(eq(memberVerification.tenantId, tenantId), eq(memberVerification.discordId, discordId)),
+    })) ?? null
+  );
 }
 
 export async function updateMemberVerification(
@@ -104,10 +112,11 @@ export async function updateMemberVerification(
   discordId: string,
   patch: Partial<typeof memberVerification.$inferInsert>,
 ): Promise<MemberVerificationRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(memberVerification)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(memberVerification.discordId, discordId))
+    .where(and(eq(memberVerification.tenantId, tenantId), eq(memberVerification.discordId, discordId)))
     .returning();
   return rows[0] ?? null;
 }
@@ -116,7 +125,10 @@ export async function listMemberVerifications(
   db: DbExecutor,
   filters: { status?: VerificationStatus; page: number; pageSize: number },
 ): Promise<{ items: MemberVerificationRow[]; total: number }> {
-  const where = filters.status ? eq(memberVerification.status, filters.status) : undefined;
+  const tenantId = await requireTenantId(db);
+  const where = filters.status
+    ? and(eq(memberVerification.tenantId, tenantId), eq(memberVerification.status, filters.status))
+    : eq(memberVerification.tenantId, tenantId);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -131,9 +143,11 @@ export async function listMemberVerifications(
 }
 
 export async function countVerificationsByStatus(db: DbExecutor): Promise<Record<string, number>> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ status: memberVerification.status, value: count() })
     .from(memberVerification)
+    .where(eq(memberVerification.tenantId, tenantId))
     .groupBy(memberVerification.status);
   return Object.fromEntries(rows.map((row) => [row.status, row.value]));
 }
@@ -160,11 +174,13 @@ export async function createVerificationSession(
   db: DbExecutor,
   input: CreateVerificationSessionInput,
 ): Promise<VerificationSessionRow> {
+  const tenantId = await requireTenantId(db);
   await db
     .update(verificationSessions)
     .set({ status: "revoked" })
     .where(
       and(
+        eq(verificationSessions.tenantId, tenantId),
         eq(verificationSessions.discordId, input.discordId),
         inArray(verificationSessions.status, ["pending", "oauth_completed"]),
       ),
@@ -172,6 +188,7 @@ export async function createVerificationSession(
   const rows = await db
     .insert(verificationSessions)
     .values({
+      tenantId,
       verificationId: input.verificationId,
       discordId: input.discordId,
       tokenHash: input.tokenHash,
@@ -190,6 +207,9 @@ export async function getVerificationSessionByTokenHash(
   db: DbExecutor,
   tokenHash: string,
 ): Promise<VerificationSessionRow | null> {
+  // The token is a secret capability that itself identifies the tenant. This
+  // lookup is deliberately cross-tenant; every follow-up action runs in the
+  // session's tenant scope.
   return (
     (await db.query.verificationSessions.findFirst({ where: eq(verificationSessions.tokenHash, tokenHash) })) ?? null
   );
@@ -199,7 +219,12 @@ export async function getVerificationSessionById(
   db: DbExecutor,
   id: string,
 ): Promise<VerificationSessionRow | null> {
-  return (await db.query.verificationSessions.findFirst({ where: eq(verificationSessions.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.verificationSessions.findFirst({
+      where: and(eq(verificationSessions.id, id), eq(verificationSessions.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function updateVerificationSession(
@@ -207,28 +232,42 @@ export async function updateVerificationSession(
   id: string,
   patch: Partial<typeof verificationSessions.$inferInsert>,
 ): Promise<VerificationSessionRow | null> {
-  const rows = await db.update(verificationSessions).set(patch).where(eq(verificationSessions.id, id)).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .update(verificationSessions)
+    .set(patch)
+    .where(and(eq(verificationSessions.id, id), eq(verificationSessions.tenantId, tenantId)))
+    .returning();
   return rows[0] ?? null;
 }
 
 /** Atomically increments the attempt counter and returns the new value. */
 export async function incrementSessionAttempts(db: DbExecutor, id: string): Promise<number> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(verificationSessions)
     .set({ attempts: sql`${verificationSessions.attempts} + 1` })
-    .where(eq(verificationSessions.id, id))
+    .where(and(eq(verificationSessions.id, id), eq(verificationSessions.tenantId, tenantId)))
     .returning({ attempts: verificationSessions.attempts });
   return rows[0]?.attempts ?? 0;
 }
 
 export async function countSessionsStartedSince(db: DbExecutor, discordId: string, since: Date): Promise<number> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ value: count() })
     .from(verificationSessions)
-    .where(and(eq(verificationSessions.discordId, discordId), gte(verificationSessions.createdAt, since)));
+    .where(
+      and(
+        eq(verificationSessions.tenantId, tenantId),
+        eq(verificationSessions.discordId, discordId),
+        gte(verificationSessions.createdAt, since),
+      ),
+    );
   return rows[0]?.value ?? 0;
 }
 
+/** Global retention sweep across every tenant. */
 export async function expireVerificationSessions(db: DbExecutor, now = new Date()): Promise<number> {
   const rows = await db
     .update(verificationSessions)
@@ -254,9 +293,10 @@ export async function createVerificationAttempt(
   db: DbExecutor,
   input: CreateVerificationAttemptInput,
 ): Promise<VerificationAttemptRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(verificationAttempts)
-    .values({ ...input, turnstileSuccess: false, outcome: "pending" })
+    .values({ tenantId, ...input, turnstileSuccess: false, outcome: "pending" })
     .onConflictDoNothing()
     .returning();
   return rows[0] ?? null;
@@ -267,15 +307,21 @@ export async function updateVerificationAttempt(
   id: string,
   patch: Partial<typeof verificationAttempts.$inferInsert>,
 ): Promise<void> {
-  await db.update(verificationAttempts).set(patch).where(eq(verificationAttempts.id, id));
+  const tenantId = await requireTenantId(db);
+  await db
+    .update(verificationAttempts)
+    .set(patch)
+    .where(and(eq(verificationAttempts.id, id), eq(verificationAttempts.tenantId, tenantId)));
 }
 
 export async function countFailedAttemptsSince(db: DbExecutor, discordId: string, since: Date): Promise<number> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ value: count() })
     .from(verificationAttempts)
     .where(
       and(
+        eq(verificationAttempts.tenantId, tenantId),
         eq(verificationAttempts.discordId, discordId),
         eq(verificationAttempts.turnstileSuccess, false),
         gte(verificationAttempts.createdAt, since),
@@ -288,7 +334,10 @@ export async function listVerificationAttempts(
   db: DbExecutor,
   filters: { discordId?: string; page: number; pageSize: number },
 ): Promise<{ items: VerificationAttemptRow[]; total: number }> {
-  const where = filters.discordId ? eq(verificationAttempts.discordId, filters.discordId) : undefined;
+  const tenantId = await requireTenantId(db);
+  const where = filters.discordId
+    ? and(eq(verificationAttempts.tenantId, tenantId), eq(verificationAttempts.discordId, filters.discordId))
+    : eq(verificationAttempts.tenantId, tenantId);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -327,7 +376,8 @@ export async function insertRiskAssessment(
   db: DbExecutor,
   input: InsertRiskAssessmentInput,
 ): Promise<RiskAssessmentRow> {
-  const rows = await db.insert(riskAssessments).values(input).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db.insert(riskAssessments).values({ ...input, tenantId }).returning();
   const row = rows[0];
   if (!row) throw new Error("insertRiskAssessment returned no row");
   return row;
@@ -338,10 +388,11 @@ export async function listRiskAssessments(
   discordId: string,
   limit = 20,
 ): Promise<RiskAssessmentRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(riskAssessments)
-    .where(eq(riskAssessments.discordId, discordId))
+    .where(and(eq(riskAssessments.tenantId, tenantId), eq(riskAssessments.discordId, discordId)))
     .orderBy(desc(riskAssessments.createdAt))
     .limit(limit);
 }
@@ -351,10 +402,11 @@ export async function reviewRiskAssessment(
   id: string,
   input: { outcome: string; reviewedBy: string },
 ): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(riskAssessments)
     .set({ reviewOutcome: input.outcome, reviewedBy: input.reviewedBy, reviewedAt: new Date() })
-    .where(eq(riskAssessments.id, id))
+    .where(and(eq(riskAssessments.id, id), eq(riskAssessments.tenantId, tenantId)))
     .returning({ id: riskAssessments.id });
   return rows.length > 0;
 }
@@ -375,9 +427,11 @@ export interface InsertSecurityEventInput {
 }
 
 export async function insertSecurityEvent(db: DbExecutor, input: InsertSecurityEventInput): Promise<SecurityEventRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(securityEvents)
     .values({
+      tenantId,
       guildId: input.guildId,
       type: input.type,
       severity: input.severity,
@@ -407,7 +461,8 @@ export async function listSecurityEvents(
   db: DbExecutor,
   filters: SecurityEventFilters,
 ): Promise<{ items: SecurityEventRow[]; total: number }> {
-  const conditions: SQL[] = [];
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [eq(securityEvents.tenantId, tenantId)];
   if (filters.type) conditions.push(eq(securityEvents.type, filters.type));
   if (filters.severity) conditions.push(eq(securityEvents.severity, filters.severity));
   if (filters.discordId) conditions.push(eq(securityEvents.discordId, filters.discordId));
@@ -428,20 +483,23 @@ export async function listSecurityEvents(
 }
 
 export async function countSecurityEventsSince(db: DbExecutor, since: Date): Promise<number> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ value: count() })
     .from(securityEvents)
-    .where(gte(securityEvents.createdAt, since));
+    .where(and(eq(securityEvents.tenantId, tenantId), gte(securityEvents.createdAt, since)));
   return rows[0]?.value ?? 0;
 }
 
 /** Counts a member's leave events in a window (join-and-leave detection). */
 export async function countMemberLeavesSince(db: DbExecutor, discordId: string, since: Date): Promise<number> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ value: count() })
     .from(securityEvents)
     .where(
       and(
+        eq(securityEvents.tenantId, tenantId),
         eq(securityEvents.discordId, discordId),
         eq(securityEvents.type, "member.leave"),
         gte(securityEvents.createdAt, since),
@@ -450,6 +508,7 @@ export async function countMemberLeavesSince(db: DbExecutor, discordId: string, 
   return rows[0]?.value ?? 0;
 }
 
+/** Global retention sweep across every tenant. */
 export async function deleteSecurityEventsOlderThan(db: DbExecutor, cutoff: Date): Promise<number> {
   const rows = await db
     .delete(securityEvents)
@@ -463,9 +522,14 @@ export async function deleteSecurityEventsOlderThan(db: DbExecutor, cutoff: Date
 /* -------------------------------------------------------------------------- */
 
 export async function getActiveQuarantine(db: DbExecutor, discordId: string): Promise<QuarantineRow | null> {
+  const tenantId = await requireTenantId(db);
   return (
     (await db.query.quarantineRecords.findFirst({
-      where: and(eq(quarantineRecords.discordId, discordId), eq(quarantineRecords.status, "active")),
+      where: and(
+        eq(quarantineRecords.tenantId, tenantId),
+        eq(quarantineRecords.discordId, discordId),
+        eq(quarantineRecords.status, "active"),
+      ),
     })) ?? null
   );
 }
@@ -480,9 +544,11 @@ export interface CreateQuarantineInput {
 
 /** Returns null when the member is already quarantined (idempotent). */
 export async function createQuarantine(db: DbExecutor, input: CreateQuarantineInput): Promise<QuarantineRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(quarantineRecords)
     .values({
+      tenantId,
       discordId: input.discordId,
       reason: input.reason,
       quarantinedBy: input.quarantinedBy,
@@ -499,6 +565,7 @@ export async function releaseQuarantine(
   id: string,
   input: { releasedBy: string; reason: string; status?: "released" | "expired" },
 ): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(quarantineRecords)
     .set({
@@ -507,7 +574,13 @@ export async function releaseQuarantine(
       releasedAt: new Date(),
       releaseReason: input.reason,
     })
-    .where(and(eq(quarantineRecords.id, id), eq(quarantineRecords.status, "active")))
+    .where(
+      and(
+        eq(quarantineRecords.tenantId, tenantId),
+        eq(quarantineRecords.id, id),
+        eq(quarantineRecords.status, "active"),
+      ),
+    )
     .returning({ id: quarantineRecords.id });
   return rows.length > 0;
 }
@@ -516,7 +589,10 @@ export async function listQuarantineRecords(
   db: DbExecutor,
   filters: { status?: "active" | "released" | "expired"; page: number; pageSize: number },
 ): Promise<{ items: QuarantineRow[]; total: number }> {
-  const where = filters.status ? eq(quarantineRecords.status, filters.status) : undefined;
+  const tenantId = await requireTenantId(db);
+  const where = filters.status
+    ? and(eq(quarantineRecords.tenantId, tenantId), eq(quarantineRecords.status, filters.status))
+    : eq(quarantineRecords.tenantId, tenantId);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -531,14 +607,15 @@ export async function listQuarantineRecords(
 }
 
 export async function countActiveQuarantines(db: DbExecutor): Promise<number> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ value: count() })
     .from(quarantineRecords)
-    .where(eq(quarantineRecords.status, "active"));
+    .where(and(eq(quarantineRecords.tenantId, tenantId), eq(quarantineRecords.status, "active")));
   return rows[0]?.value ?? 0;
 }
 
-/** Returns active quarantines whose expiry has passed. */
+/** Global expiry sweep; returns active quarantines of every tenant. */
 export async function listExpiredQuarantines(db: DbExecutor, now = new Date()): Promise<QuarantineRow[]> {
   return db
     .select()
@@ -562,9 +639,11 @@ export interface CreateRaidIncidentInput {
 }
 
 export async function createRaidIncident(db: DbExecutor, input: CreateRaidIncidentInput): Promise<RaidIncidentRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(raidIncidents)
     .values({
+      tenantId,
       guildId: input.guildId,
       type: input.type,
       severity: input.severity,
@@ -584,7 +663,8 @@ export async function getActiveRaidIncident(
   db: DbExecutor,
   type?: RaidIncidentRow["type"],
 ): Promise<RaidIncidentRow | null> {
-  const conditions: SQL[] = [eq(raidIncidents.status, "active")];
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [eq(raidIncidents.tenantId, tenantId), eq(raidIncidents.status, "active")];
   if (type) conditions.push(eq(raidIncidents.type, type));
   return (
     (await db.query.raidIncidents.findFirst({
@@ -599,10 +679,11 @@ export async function updateRaidIncident(
   id: string,
   patch: Partial<typeof raidIncidents.$inferInsert>,
 ): Promise<RaidIncidentRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(raidIncidents)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(raidIncidents.id, id))
+    .where(and(eq(raidIncidents.id, id), eq(raidIncidents.tenantId, tenantId)))
     .returning();
   return rows[0] ?? null;
 }
@@ -611,7 +692,10 @@ export async function listRaidIncidents(
   db: DbExecutor,
   filters: { status?: RaidIncidentRow["status"]; page: number; pageSize: number },
 ): Promise<{ items: RaidIncidentRow[]; total: number }> {
-  const where = filters.status ? eq(raidIncidents.status, filters.status) : undefined;
+  const tenantId = await requireTenantId(db);
+  const where = filters.status
+    ? and(eq(raidIncidents.tenantId, tenantId), eq(raidIncidents.status, filters.status))
+    : eq(raidIncidents.tenantId, tenantId);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -630,9 +714,14 @@ export async function listRaidIncidents(
 /* -------------------------------------------------------------------------- */
 
 export async function getActiveLockdown(db: DbExecutor, guildId: string): Promise<LockdownSnapshotRow | null> {
+  const tenantId = await requireTenantId(db);
   return (
     (await db.query.lockdownSnapshots.findFirst({
-      where: and(eq(lockdownSnapshots.guildId, guildId), eq(lockdownSnapshots.status, "active")),
+      where: and(
+        eq(lockdownSnapshots.tenantId, tenantId),
+        eq(lockdownSnapshots.guildId, guildId),
+        eq(lockdownSnapshots.status, "active"),
+      ),
     })) ?? null
   );
 }
@@ -652,9 +741,11 @@ export async function createLockdownSnapshot(
     overwrites?: ManagedOverwrite[];
   },
 ): Promise<LockdownSnapshotRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(lockdownSnapshots)
     .values({
+      tenantId,
       guildId: input.guildId,
       reason: input.reason,
       triggeredBy: input.triggeredBy,
@@ -671,7 +762,12 @@ export async function updateLockdownSnapshot(
   id: string,
   patch: Partial<typeof lockdownSnapshots.$inferInsert>,
 ): Promise<LockdownSnapshotRow | null> {
-  const rows = await db.update(lockdownSnapshots).set(patch).where(eq(lockdownSnapshots.id, id)).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .update(lockdownSnapshots)
+    .set(patch)
+    .where(and(eq(lockdownSnapshots.id, id), eq(lockdownSnapshots.tenantId, tenantId)))
+    .returning();
   return rows[0] ?? null;
 }
 
@@ -679,14 +775,16 @@ export async function listLockdowns(
   db: DbExecutor,
   filters: { page: number; pageSize: number },
 ): Promise<{ items: LockdownSnapshotRow[]; total: number }> {
+  const tenantId = await requireTenantId(db);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
       .from(lockdownSnapshots)
+      .where(eq(lockdownSnapshots.tenantId, tenantId))
       .orderBy(desc(lockdownSnapshots.triggeredAt))
       .limit(filters.pageSize)
       .offset((filters.page - 1) * filters.pageSize),
-    db.select({ value: count() }).from(lockdownSnapshots),
+    db.select({ value: count() }).from(lockdownSnapshots).where(eq(lockdownSnapshots.tenantId, tenantId)),
   ]);
   return { items: rows, total: totalRow[0]?.value ?? 0 };
 }

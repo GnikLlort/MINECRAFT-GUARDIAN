@@ -1,3 +1,4 @@
+export * from "./tenant.js";
 export * from "./core.js";
 export * from "./security.js";
 export * from "./moderation.js";

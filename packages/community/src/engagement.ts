@@ -1,5 +1,6 @@
 import { eq } from "drizzle-orm";
 import {
+  currentGuildId,
   achievements as achievementsTable,
   addXp,
   castPollVote,
@@ -207,7 +208,7 @@ export class EngagementService {
       throw new ValidationError("A poll must end in the future");
     }
     const poll = await createPoll(this.options.db, {
-      guildId: this.options.guildId,
+      guildId: currentGuildId() ?? this.options.guildId,
       channelId: input.channelId,
       question,
       options: options.map((option, index) => ({ id: `opt${index + 1}`, label: option })),
@@ -289,7 +290,7 @@ export class EngagementService {
     const content = sanitizePlainText(input.content, 1000);
     if (content.length < 5) throw new ValidationError("A suggestion must be at least 5 characters");
     const suggestion = await createSuggestion(this.options.db, {
-      guildId: this.options.guildId,
+      guildId: currentGuildId() ?? this.options.guildId,
       channelId: config.suggestions.channelId,
       authorDiscordId: input.authorId,
       content,
@@ -382,7 +383,7 @@ export class EngagementService {
     const config = await this.getConfig();
     if (!config.starboard.enabled) return null;
     const entry = await upsertStarboardEntry(this.options.db, {
-      guildId: this.options.guildId,
+      guildId: currentGuildId() ?? this.options.guildId,
       sourceChannelId: input.sourceChannelId,
       sourceMessageId: input.sourceMessageId,
       authorDiscordId: input.authorDiscordId,
@@ -437,7 +438,7 @@ export class EngagementService {
       throw new ValidationError("The event must end after it starts");
     }
     return createEvent(this.options.db, {
-      guildId: this.options.guildId,
+      guildId: currentGuildId() ?? this.options.guildId,
       channelId: input.channelId ?? null,
       title,
       description: input.description ? sanitizePlainText(input.description, 1000) : null,

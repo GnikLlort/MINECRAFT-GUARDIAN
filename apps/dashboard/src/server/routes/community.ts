@@ -33,7 +33,7 @@ const SNOWFLAKE = /^\d{17,20}$/;
 /** `GET /api/community/tickets?status=&type=&page=` */
 export function handleListTickets(request: Request, deps: RouteDeps): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "tickets.view" });
+    const guarded = await guard(request, deps, { permission: "tickets.view", feature: "tickets.support" });
     if (isResponse(guarded)) return guarded;
     const url = new URL(request.url);
     const status = queryString(url, "status");
@@ -63,7 +63,7 @@ export function handleListTickets(request: Request, deps: RouteDeps): Promise<Re
 /** `GET /api/community/tickets/[id]` — ticket and its transcript. */
 export function handleGetTicket(request: Request, deps: RouteDeps, id: string): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "tickets.view" });
+    const guarded = await guard(request, deps, { permission: "tickets.view", feature: "tickets.support" });
     if (isResponse(guarded)) return guarded;
     return json(await deps.services.tickets.get(parseUuid(id)));
   });
@@ -77,7 +77,11 @@ const ticketActionSchema = z.object({
 /** `POST /api/community/tickets/[id]` — `{ action, reason? }` */
 export function handleTicketAction(request: Request, deps: RouteDeps, id: string): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "tickets.manage", mutation: true });
+    const guarded = await guard(request, deps, {
+      permission: "tickets.manage",
+      feature: "tickets.support",
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     const ticketId = parseUuid(id);
     const body = await readJson(request, ticketActionSchema);
@@ -212,7 +216,11 @@ const pollSchema = z.object({
 /** `POST /api/community/polls` */
 export function handleCreatePoll(request: Request, deps: RouteDeps): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "community.manage", mutation: true });
+    const guarded = await guard(request, deps, {
+      permission: "community.manage",
+      feature: "community.advanced",
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     const body = await readJson(request, pollSchema);
     const poll = await deps.services.engagement.createPoll({
@@ -231,7 +239,11 @@ export function handleCreatePoll(request: Request, deps: RouteDeps): Promise<Res
 /** `POST /api/community/polls/[id]` — closes a poll and returns the results. */
 export function handleClosePoll(request: Request, deps: RouteDeps, id: string): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "community.manage", mutation: true });
+    const guarded = await guard(request, deps, {
+      permission: "community.manage",
+      feature: "community.advanced",
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     return json(await deps.services.engagement.closePoll(parseUuid(id)));
   });
@@ -268,7 +280,11 @@ const giveawaySchema = z.object({
 /** `POST /api/community/giveaways` */
 export function handleCreateGiveaway(request: Request, deps: RouteDeps): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "community.manage", mutation: true });
+    const guarded = await guard(request, deps, {
+      permission: "community.manage",
+      feature: "community.advanced",
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     const body = await readJson(request, giveawaySchema);
     const giveaway = await deps.services.giveaways.create({
@@ -289,7 +305,11 @@ const giveawayActionSchema = z.object({ action: z.enum(["end", "cancel"]) });
 /** `POST /api/community/giveaways/[id]` — `{ action: "end" | "cancel" }` */
 export function handleGiveawayAction(request: Request, deps: RouteDeps, id: string): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "community.manage", mutation: true });
+    const guarded = await guard(request, deps, {
+      permission: "community.manage",
+      feature: "community.advanced",
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     const giveawayId = parseUuid(id);
     const body = await readJson(request, giveawayActionSchema);

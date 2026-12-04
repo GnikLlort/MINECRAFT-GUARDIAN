@@ -15,19 +15,17 @@ export const dynamic = "force-dynamic";
 
 export default async function AdminPage() {
   const { services, session } = await requirePageSession("/admin");
-  if (!canAny(session, ["members.view", "system.view", "audit.view", "backups.manage"])) return <Denied />;
+  if (!session.isOwner && !canAny(session, ["members.view", "system.view", "audit.view"])) return <Denied />;
   const db = services.database.db;
 
   const [administrators, sessions, audit, backups, files, jobs] = await Promise.all([
     can(session, "members.view") ? listAdministrators(db) : Promise.resolve(null),
     services.auth.listSessions(session.session.discordId),
     can(session, "audit.view") ? listAuditLogs(db, { page: 1, pageSize: 25 }) : Promise.resolve(null),
-    can(session, "backups.manage")
+    session.isOwner
       ? db.select().from(backupRecords).orderBy(desc(backupRecords.startedAt)).limit(10)
       : Promise.resolve(null),
-    can(session, "backups.manage")
-      ? listBackupFiles(services.config.backupDir).catch(() => [])
-      : Promise.resolve(null),
+    session.isOwner ? listBackupFiles(services.config.backupDir).catch(() => []) : Promise.resolve(null),
     can(session, "system.view")
       ? db.select().from(scheduledJobs).orderBy(scheduledJobs.queue)
       : Promise.resolve(null),
