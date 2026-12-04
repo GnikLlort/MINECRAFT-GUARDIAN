@@ -1,0 +1,46 @@
+# Reverse proxy for the Minecraft Guardian dashboard.
+#
+# APP_HOSTNAME and DASHBOARD_PORT are passed by
+# infrastructure/docker/compose.yaml. Caddy obtains and renews a certificate
+# for the hostname automatically and redirects HTTP to HTTPS, so ports 80 and
+# 443 must reach this container from the internet and the hostname must
+# resolve to the host.
+#
+# To receive certificate expiry notices, add a global block:
+#
+# {
+# 	email you@example.com
+# }
+
+{$APP_HOSTNAME} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# `dynamic a` re-resolves the service name, so a recreated dashboard
+	# container with a new address is picked up without restarting Caddy.
+	#
+	# Caddy sets X-Forwarded-For, X-Forwarded-Proto and X-Forwarded-Host. The
+	# dashboard trusts exactly one proxy (TRUST_PROXY_HOPS=1) and reads the
+	# last X-Forwarded-For entry as the client address.
+	reverse_proxy {
+		dynamic a dashboard {$DASHBOARD_PORT:3000} {
+			refresh 30s
+		}
+	}
+
+	# Access logging is off on purpose: /verify/<token> is a capability URL and
+	# must not end up in a log file. If you need it, log to stdout and redact
+	# the path first.
+	#
+	# log {
+	# 	output stdout
+	# 	format json
+	# }
+}

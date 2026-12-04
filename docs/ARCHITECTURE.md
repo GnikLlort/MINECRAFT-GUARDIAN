@@ -261,6 +261,10 @@ dashboard's own scripts; the single `ActionButton` component sends it as
 address, which requires `TRUST_PROXY_HOPS` to match the number of proxies in
 front of the application.
 
+**Health.** `GET /api/health` needs no session. It answers 200 with the
+database round-trip time, or 503 when the database is unreachable, and is what
+the container health check calls.
+
 **Build.** The dashboard is built with `next build --webpack` and
 `experimental.extensionAlias`, because the workspace packages import their
 TypeScript sources through `./file.js` specifiers, which Turbopack does not
@@ -310,11 +314,71 @@ replaces every table in a single transaction.
 
 ## 13. Deployment
 
-Docker Compose: `postgres`, `migrate` (one-shot), `bot`, `worker`, `dashboard`,
-`caddy`. Only ports 80/443 are published. PostgreSQL is reachable only on the
-internal network. Health checks and `restart: unless-stopped` are configured
-for every long-running service.
+`infrastructure/docker/compose.yaml` runs six services on one host:
 
-The dashboard image runs the standalone Next.js server built by
-`pnpm --filter @guardian/dashboard build`; the bot and the worker run their
-TypeScript entry points with `tsx`.
+| Service     | Image                | What it runs                                                                     |
+| ----------- | -------------------- | -------------------------------------------------------------------------------- |
+| `postgres`  | `postgres:18-alpine` | PostgreSQL 18.7 with the `pgdata` volume                                         |
+| `migrate`   | app image            | `scripts/migrate.ts` once; every other service waits for it to exit successfully |
+| `bot`       | app image            | `apps/bot/src/index.ts`                                                          |
+| `worker`    | app image            | `apps/worker/src/index.ts`, with the `backups` volume                            |
+| `dashboard` | dashboard image      | the standalone Next.js server, with the `backups` volume                         |
+| `caddy`     | `caddy:2-alpine`     | automatic HTTPS and the reverse proxy                                            |
+
+Only Caddy publishes ports (80, 443 and 443/udp for HTTP/3). PostgreSQL, the
+bot, the worker and the dashboard are reachable on the `guardian` bridge
+network only. Every long-running service uses `restart: unless-stopped`.
+
+**Images.** `infrastructure/docker/Dockerfile` has two targets:
+
+- `app` — bot, worker and the console scripts. The packages ship TypeScript
+  sources, so the image holds the sources and the production dependency tree
+  (`pnpm install --frozen-lockfile --prod --filter '!@guardian/dashboard'`).
+  The root package lists the runtime dependencies of the console scripts
+  under `dependencies`, which keeps the test tooling out of the image. The
+  entry points run as `node --import tsx <entry>`, so the application is PID 1
+  and receives `SIGTERM` directly.
+- `dashboard` — `pnpm --filter @guardian/dashboard build`, then the standalone
+  output plus `.next/static`. It contains no package manager and no sources.
+
+Both images run as the unprivileged `node` user. `PORT` and `HOSTNAME` are set
+for the standalone server; Docker replaces `HOSTNAME` with the container name
+at run time, so Compose sets it back to `0.0.0.0`.
+
+**Configuration.** Every service reads the repository-root `.env` through
+`env_file`; `.env.example` documents each variable. The proxy gets only
+`APP_HOSTNAME` and `DASHBOARD_PORT` through Compose interpolation, so the
+secrets in `.env` never enter the container that faces the internet. Compose
+must therefore be run with `--env-file .env`.
+
+**Proxy.** `infrastructure/caddy/Caddyfile` serves one site,
+`{$APP_HOSTNAME}`, with automatic HTTPS and HTTP-to-HTTPS redirection. The
+upstream is a dynamic `A` lookup of the `dashboard` service, so a recreated
+container with a new address is picked up without restarting Caddy. Caddy sets
+`X-Forwarded-For`; the dashboard reads the last entry as the client address
+because `TRUST_PROXY_HOPS` is 1. Request logging is disabled: `/verify/<token>`
+is a capability URL and must not be written to a log.
+
+**Health checks.** The bot and the worker expose `/healthz` and `/readyz` on
+their health ports; Compose polls `/readyz`. The dashboard answers
+`GET /api/health`. PostgreSQL is checked with `pg_isready` over TCP, because
+the entry point runs a temporary server on the Unix socket while it
+initialises. `migrate` must exit with code 0 before the bot, the worker and
+the dashboard start.
+
+**Storage.** Four volumes: `pgdata` at `/var/lib/postgresql` (PostgreSQL 18
+keeps `PGDATA` in `/var/lib/postgresql/18/docker`), `backups` at
+`/var/lib/minecraft-guardian/backups`, and Caddy's `caddy_data` and
+`caddy_config`. `infrastructure/backups/README.md` describes the backup
+schedule, off-host copies and the bind-mount alternative.
+
+**Upgrades.** Migrations are forward-only and are applied by the `migrate`
+service before the new containers start. After pulling a new revision, run
+`docker compose … run --rm migrate` and then `docker compose … up -d --build`;
+the README has the full commands.
+
+**Verification status.** No image was built in the development sandbox,
+because Docker is not available there. The stages were reproduced on the host
+instead: a manifest-only `pnpm install --frozen-lockfile` with and without
+`--prod`, every entry point started from the resulting trees, and a production
+dashboard build whose standalone server was started and probed over HTTP.

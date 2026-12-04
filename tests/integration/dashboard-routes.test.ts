@@ -5,7 +5,13 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import type { DashboardConfig } from "@guardian/config";
 import { CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, VERIFY_COOKIE_NAME } from "@guardian/config";
-import { auditLogs, memberVerification, moderationCases, type Database } from "@guardian/database";
+import {
+  auditLogs,
+  createDatabase,
+  memberVerification,
+  moderationCases,
+  type Database,
+} from "@guardian/database";
 import { DiscordOAuthClient } from "@guardian/discord";
 import { bootstrapOwner } from "@guardian/permissions";
 import { createLogger } from "@guardian/shared";
@@ -43,6 +49,7 @@ import {
   handleGetTicket,
   handleTicketAction,
 } from "../../apps/dashboard/src/server/routes/community.js";
+import { handleHealth } from "../../apps/dashboard/src/server/routes/health.js";
 import {
   handleCheckServer,
   handleCreateMaintenance,
@@ -336,6 +343,30 @@ beforeEach(async () => {
 });
 
 /* ---------------------------------- tests ---------------------------------- */
+
+describe("health route", () => {
+  it("reports readiness without a session", async () => {
+    const response = await handleHealth(deps);
+    expect(response.status).toBe(200);
+    const body = await bodyOf(response);
+    expect(body.status).toBe("ok");
+    expect((body.checks as { database: { status: string } }).database.status).toBe("ok");
+  });
+
+  it("reports 503 when the database is unreachable", async () => {
+    const unreachable = createDatabase({
+      connectionString: "postgres://guardian:guardian@127.0.0.1:1/guardian",
+      max: 1,
+    });
+    try {
+      const response = await handleHealth({ services: { ...services, database: unreachable } });
+      expect(response.status).toBe(503);
+      expect((await bodyOf(response)).status).toBe("fail");
+    } finally {
+      await unreachable.close();
+    }
+  });
+});
 
 describe("authentication", () => {
   it("redirects the login to Discord with a state", async () => {

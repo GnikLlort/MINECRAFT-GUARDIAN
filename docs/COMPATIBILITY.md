@@ -65,15 +65,14 @@ in `packages/minecraft` and tested against protocol-level mock servers
 - discord.js 14.28.1 targets REST API v10 and the current Gateway.
 - **Gateway intents** (only what is required):
   - `Guilds`, `GuildMembers` (privileged — join/leave detection and member
-    management), `GuildMessages`, `GuildMessageReactions`, `GuildModeration`,
-    `GuildInvites`, `GuildWebhooks`, `GuildEmojisAndStickers`,
-    `AutoModerationConfiguration`, `AutoModerationExecution`.
+    management), `GuildMessages`, `GuildModeration`.
   - `MessageContent` (privileged) is **optional** and controlled by
     `DISCORD_ENABLE_MESSAGE_CONTENT_INTENT`. Without it the bot cannot read
-    message text; content-based automod is then disabled and the bot says so in
-    `/bot diagnostics`. Metadata-only protections (flood, mention counts) and
-    native Discord AutoMod rules keep working.
-  - `GuildPresences` is **not** used.
+    message text; content-based automod rules are skipped and the bot says so
+    in `/bot diagnostics`. Metadata-only protections (flood, mention counts)
+    keep working.
+  - Presence, reactions, invites, webhooks and AutoMod events are **not**
+    used.
 - **OAuth2**: Authorization Code grant, scopes `identify` and
   `guilds.members.read`. The token endpoint accepts only
   `application/x-www-form-urlencoded`. The client secret is sent with HTTP
@@ -159,12 +158,19 @@ performed**; this is stated in the final report as well.
 
 ## 6. Container images
 
-- `node:24-alpine` for bot, worker and dashboard; `postgres:18-alpine` for the
-  database; `caddy:2-alpine` for the proxy.
-- `pg_dump`/`pg_restore` are installed in the worker image (client tools only)
-  for backups.
+- `node:24-alpine` for the app image (bot, worker, migration job) and the
+  dashboard image; `postgres:18-alpine` for the database; `caddy:2-alpine` for
+  the proxy. The tags are not pinned to a digest.
+- `postgres:18-alpine` sets `PGDATA=/var/lib/postgresql/18/docker` and declares
+  `/var/lib/postgresql` as its volume, so the data volume is mounted there and
+  not at `/var/lib/postgresql/data`.
+- Backups do not use `pg_dump`: the worker streams a logical dump through the
+  `pg` driver, so the app image contains no PostgreSQL client tools.
 - No image was built in the build sandbox (Docker is unavailable there). The
-  Dockerfiles are reviewed but not executed; see the final report.
+  Dockerfile stages were reproduced on the host instead: a manifest-only
+  `pnpm install --frozen-lockfile` with and without `--prod`, every entry
+  point started from the resulting trees, and a production dashboard build
+  whose standalone server was probed over HTTP.
 
 ## 7. Security advisories and maintenance status
 

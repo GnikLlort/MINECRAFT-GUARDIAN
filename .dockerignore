@@ -12,6 +12,7 @@ coverage
 tests
 docs
 *.log
+*.tsbuildinfo
 .pgdata
 backups
 infrastructure/backups/data

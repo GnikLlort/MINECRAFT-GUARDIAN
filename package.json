@@ -39,8 +39,9 @@
     "format:check": "prettier --check .",
     "backup:prune": "tsx scripts/backup.ts prune"
   },
-  "devDependencies": {
+  "dependencies": {
     "@guardian/analytics": "workspace:*",
+    "@guardian/backup": "workspace:*",
     "@guardian/community": "workspace:*",
     "@guardian/config": "workspace:*",
     "@guardian/database": "workspace:*",
@@ -51,20 +52,21 @@
     "@guardian/permissions": "workspace:*",
     "@guardian/security": "workspace:*",
     "@guardian/shared": "workspace:*",
+    "tsx": "4.23.15"
+  },
+  "devDependencies": {
     "@types/node": "24.19.4",
     "@types/pg": "8.23.1",
     "discord.js": "14.28.1",
     "drizzle-kit": "0.31.11",
+    "drizzle-orm": "0.45.4",
     "embedded-postgres": "18.7.0-beta.19",
     "pg": "8.23.1",
     "pg-boss": "12.40.1",
     "pino": "10.4.0",
     "prettier": "3.10.2",
-    "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vitest": "5.1.2",
-    "zod": "4.6.7",
-    "drizzle-orm": "0.45.4",
-    "@guardian/backup": "workspace:*"
+    "zod": "4.6.7"
   }
 }

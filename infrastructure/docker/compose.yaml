@@ -1,0 +1,186 @@
+name: minecraft-guardian
+
+# Deployment of every Minecraft Guardian service on one host.
+#
+# Run from the repository root:
+#
+#   docker compose --env-file .env -f infrastructure/docker/compose.yaml up -d --build
+#
+# `--env-file .env` is required: Compose interpolates APP_HOSTNAME and
+# DASHBOARD_PORT for the proxy, so that the secrets in `.env` are not handed to
+# the container that faces the internet. The other services read `.env` through
+# `env_file`.
+#
+# Only Caddy publishes ports. PostgreSQL, the bot, the worker and the
+# dashboard are reachable on the `guardian` network only.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# The bot, the worker and the one-shot migration job share one image.
+x-app: &app
+  image: minecraft-guardian-app:local
+  build:
+    context: ../..
+    dockerfile: infrastructure/docker/Dockerfile
+    target: app
+  env_file:
+    - ../../.env
+  networks:
+    - guardian
+  logging: *logging
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    env_file:
+      - ../../.env
+    volumes:
+      # PostgreSQL 18 keeps PGDATA in /var/lib/postgresql/18/docker, so the
+      # whole /var/lib/postgresql directory is the volume.
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      # 127.0.0.1 rather than the socket: the entry point runs a temporary
+      # server on the socket during initialisation, before the real one listens.
+      test:
+        [
+          "CMD-SHELL",
+          'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER:-guardian}" -d "$${POSTGRES_DB:-guardian}"',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - guardian
+    logging: *logging
+
+  # Applies pending migrations and exits. Every other service waits for it.
+  migrate:
+    <<: *app
+    command: ["node", "--import", "tsx", "scripts/migrate.ts"]
+    working_dir: /app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  bot:
+    <<: *app
+    command: ["node", "--import", "tsx", "src/index.ts"]
+    working_dir: /app/apps/bot
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # /readyz reports the gateway connection and the database.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:$${BOT_HEALTH_PORT:-8081}/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  worker:
+    <<: *app
+    command: ["node", "--import", "tsx", "src/index.ts"]
+    working_dir: /app/apps/worker
+    volumes:
+      # Encrypted database backups, written by the daily job and by the
+      # dashboard's backup actions.
+      - backups:/var/lib/minecraft-guardian/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # /readyz reports the database and the pg-boss schema.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:$${WORKER_HEALTH_PORT:-8082}/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    # pg-boss stops gracefully and waits up to 30 seconds for running jobs.
+    stop_grace_period: 45s
+
+  dashboard:
+    image: minecraft-guardian-dashboard:local
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile
+      target: dashboard
+    env_file:
+      - ../../.env
+    environment:
+      # Docker sets HOSTNAME to the container name, which the standalone server
+      # would bind to instead of every interface.
+      HOSTNAME: 0.0.0.0
+      # The standalone server reads PORT; the application configuration calls
+      # the same value DASHBOARD_PORT.
+      PORT: ${DASHBOARD_PORT:-3000}
+    volumes:
+      - backups:/var/lib/minecraft-guardian/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:$${PORT:-3000}/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    stop_grace_period: 30s
+    networks:
+      - guardian
+    logging: *logging
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      APP_HOSTNAME: "${APP_HOSTNAME:?APP_HOSTNAME is not set. Run Compose with --env-file .env}"
+      DASHBOARD_PORT: ${DASHBOARD_PORT:-3000}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ../caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      dashboard:
+        condition: service_healthy
+    healthcheck:
+      # The admin API listens on localhost only; a response proves that the
+      # HTTP server is up.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - guardian
+    logging: *logging
+
+networks:
+  guardian:
+    driver: bridge
+
+volumes:
+  pgdata:
+  backups:
+  caddy_data:
+  caddy_config:
