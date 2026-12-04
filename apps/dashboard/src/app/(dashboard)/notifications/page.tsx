@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { NotificationManager, type ChannelOption, type RouteView } from "@/components/NotificationManager";
 import { Denied, PageHeader } from "@/components/ui";
-import { can, requirePageSession } from "@/server/page";
+import { can, requirePageSession, isTenantOwner } from "@/server/page";
 import { overrideCounts } from "@/server/routes/notifications";
 import { NOTIFICATION_GROUPS } from "@guardian/notifications";
 
@@ -55,7 +55,7 @@ export default async function NotificationsPage() {
         <Link href="/notifications/history" className="text-sky-400 hover:underline">
           Notification history
         </Link>
-        {session.isOwner && (
+        {isTenantOwner(session) && (
           <Link href="/setup" className="text-sky-400 hover:underline">
             Set Up My Discord Server
           </Link>

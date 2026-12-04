@@ -1,5 +1,6 @@
 import { randomInt } from "node:crypto";
 import {
+  currentGuildId,
   createGiveaway,
   enterGiveaway,
   getGiveaway,
@@ -82,7 +83,7 @@ export class GiveawayService {
     const startsAt = input.now ?? new Date();
     const endsAt = new Date(startsAt.getTime() + input.durationMinutes * 60_000);
     const giveaway = await createGiveaway(this.options.db, {
-      guildId: this.options.guildId,
+      guildId: currentGuildId() ?? this.options.guildId,
       channelId: input.channelId,
       title,
       description: input.description ? sanitizePlainText(input.description, 1000) : null,

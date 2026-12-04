@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { tenantRef } from "./tenant.js";
 import {
   boolean,
   index,
@@ -42,6 +43,7 @@ export const minecraftServers = pgTable(
   "minecraft_servers",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     name: text("name").notNull(),
     edition: serverEditionEnum("edition").notNull(),
     address: text("address").notNull(),
@@ -92,9 +94,9 @@ export const minecraftServers = pgTable(
   },
   (table) => [
     uniqueIndex("minecraft_servers_name_uniq")
-      .on(table.name)
+      .on(table.tenantId, table.name)
       .where(sql`${table.deletedAt} IS NULL`),
-    index("minecraft_servers_enabled_idx").on(table.enabled, table.status),
+    index("minecraft_servers_enabled_idx").on(table.tenantId, table.enabled, table.status),
   ],
 );
 
@@ -106,6 +108,7 @@ export const serverChecks = pgTable(
   "server_checks",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     serverId: uuid("server_id")
       .notNull()
       .references(() => minecraftServers.id, { onDelete: "cascade" }),
@@ -132,6 +135,7 @@ export const serverIncidents = pgTable(
   "server_incidents",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     serverId: uuid("server_id")
       .notNull()
       .references(() => minecraftServers.id, { onDelete: "cascade" }),
@@ -164,6 +168,7 @@ export const maintenanceWindows = pgTable(
   "maintenance_windows",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     serverId: uuid("server_id")
       .notNull()
       .references(() => minecraftServers.id, { onDelete: "cascade" }),
@@ -188,6 +193,7 @@ export const notificationConfig = pgTable(
   "notification_config",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     targetType: text("target_type").notNull(),
     targetId: uuid("target_id"),
     channelId: text("channel_id").notNull(),
@@ -198,10 +204,10 @@ export const notificationConfig = pgTable(
   },
   (table) => [
     uniqueIndex("notification_config_default_uniq")
-      .on(table.targetType)
+      .on(table.tenantId, table.targetType)
       .where(sql`${table.targetId} IS NULL`),
     uniqueIndex("notification_config_target_uniq")
-      .on(table.targetType, table.targetId)
+      .on(table.tenantId, table.targetType, table.targetId)
       .where(sql`${table.targetId} IS NOT NULL`),
   ],
 );
@@ -210,6 +216,7 @@ export const uptimeAggregates = pgTable(
   "uptime_aggregates",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     serverId: uuid("server_id")
       .notNull()
       .references(() => minecraftServers.id, { onDelete: "cascade" }),

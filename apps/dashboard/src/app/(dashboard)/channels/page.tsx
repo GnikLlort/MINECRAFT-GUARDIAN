@@ -2,7 +2,7 @@ import Link from "next/link";
 import { ChannelManager, type CatalogEntry, type CategoryOption, type ChannelRow, type RoleOption } from "@/components/ChannelManager";
 import type { Visibility } from "@/components/SetupWizard";
 import { Denied, PageHeader } from "@/components/ui";
-import { can, requirePageSession } from "@/server/page";
+import { can, requirePageSession, isTenantOwner } from "@/server/page";
 import { NOTIFICATION_CATEGORIES, VISIBILITY_LABELS, getNotificationCategory } from "@guardian/notifications";
 
 export const dynamic = "force-dynamic";
@@ -56,14 +56,14 @@ export default async function ChannelsPage() {
       <PageHeader
         title="Channels"
         description={`Every text channel the bot can see in ${snapshot.guild.name}, with the notifications routed to it. ${
-          session.isOwner ? "You can rename channels and apply a visibility preset here." : "Only the server owner can change channels."
+          isTenantOwner(session) ? "You can rename channels and apply a visibility preset here." : "Only the server owner can change channels."
         }`}
       />
       <div className="mb-4 flex flex-wrap gap-3 text-sm">
         <Link href="/notifications" className="text-sky-400 hover:underline">
           Notification routes
         </Link>
-        {session.isOwner && (
+        {isTenantOwner(session) && (
           <Link href="/setup" className="text-sky-400 hover:underline">
             Set Up My Discord Server
           </Link>
@@ -79,7 +79,7 @@ export default async function ChannelsPage() {
         categories={categories}
         roles={roles}
         catalog={catalog}
-        canManage={session.isOwner}
+        canManage={isTenantOwner(session)}
         visibilityLabels={VISIBILITY_LABELS as Record<Visibility, string>}
       />
     </>

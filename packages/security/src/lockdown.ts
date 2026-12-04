@@ -8,8 +8,7 @@ import {
   type ManagedOverwrite,
 } from "@guardian/database";
 import { EMBED_COLORS, buildEmbed, type NotificationDispatcher } from "@guardian/notifications";
-import { isOwner } from "@guardian/permissions";
-import { DISCORD_CHANNEL_TYPE, ForbiddenError, type DiscordGateway, type Logger } from "@guardian/shared";
+import { DISCORD_CHANNEL_TYPE, type DiscordGateway, type Logger } from "@guardian/shared";
 import type { LockdownConfig } from "./config.js";
 
 export interface LockdownActivation {
@@ -48,9 +47,24 @@ const MANAGED_PERMISSIONS = [
   "SendMessagesInThreads",
 ] as const;
 
-const DENY_MEMBER = ["SendMessages", "AddReactions", "AttachFiles", "CreatePublicThreads", "CreatePrivateThreads", "SendMessagesInThreads"];
+const DENY_MEMBER = [
+  "SendMessages",
+  "AddReactions",
+  "AttachFiles",
+  "CreatePublicThreads",
+  "CreatePrivateThreads",
+  "SendMessagesInThreads",
+];
 const DENY_MEMBER_WITH_VIEW = ["ViewChannel", ...DENY_MEMBER];
-const ALLOW_STAFF = ["ViewChannel", "SendMessages", "AttachFiles", "AddReactions", "SendMessagesInThreads", "CreatePublicThreads", "CreatePrivateThreads"];
+const ALLOW_STAFF = [
+  "ViewChannel",
+  "SendMessages",
+  "AttachFiles",
+  "AddReactions",
+  "SendMessagesInThreads",
+  "CreatePublicThreads",
+  "CreatePrivateThreads",
+];
 
 interface TargetPlan {
   targetId: string;
@@ -67,7 +81,8 @@ function snapshotTarget(
   applied: { allow: string[]; deny: string[] },
   current: { allow: string[]; deny: string[] } | null,
 ): TargetPlan {
-  const pick = (names: readonly string[], source: string[]): string[] => names.filter((name) => source.includes(name));
+  const pick = (names: readonly string[], source: string[]): string[] =>
+    names.filter((name) => source.includes(name));
   return {
     targetId,
     targetType,
@@ -87,7 +102,8 @@ function mergeOverwrite(
   current: { allow: string[]; deny: string[] } | null,
   applied: { allow: string[]; deny: string[] },
 ): { allow: string[]; deny: string[] } {
-  const keep = (names: readonly string[], source: string[]): string[] => source.filter((name) => !names.includes(name));
+  const keep = (names: readonly string[], source: string[]): string[] =>
+    source.filter((name) => !names.includes(name));
   const baseAllow = keep(MANAGED_PERMISSIONS, current?.allow ?? []);
   const baseDeny = keep(MANAGED_PERMISSIONS, current?.deny ?? []);
   // A permission cannot be both allowed and denied; the applied deny wins.
@@ -154,7 +170,9 @@ export class LockdownService {
       return { applied: 0, failed: 0, alreadyActive: true, snapshot: existing };
     }
 
-    const channels = (await this.discord.getChannels()).filter((channel) => MANAGED_CHANNEL_TYPES.has(channel.type));
+    const channels = (await this.discord.getChannels()).filter((channel) =>
+      MANAGED_CHANNEL_TYPES.has(channel.type),
+    );
     const managed =
       input.config.managedChannelIds.length === 0
         ? channels
@@ -162,7 +180,11 @@ export class LockdownService {
 
     // Targets that lose access.
     const targets: { id: string; label: string; deny: string[] }[] = [
-      { id: input.guildId, label: "@everyone", deny: input.config.readOnlyForAll ? DENY_MEMBER : DENY_MEMBER_WITH_VIEW },
+      {
+        id: input.guildId,
+        label: "@everyone",
+        deny: input.config.readOnlyForAll ? DENY_MEMBER : DENY_MEMBER_WITH_VIEW,
+      },
     ];
     if (input.config.restrictUnverified && input.unverifiedRoleId) {
       targets.push({ id: input.unverifiedRoleId, label: "New Member role", deny: DENY_MEMBER_WITH_VIEW });
@@ -174,11 +196,24 @@ export class LockdownService {
     for (const channel of managed) {
       const channelOverwrites = await this.discord.getChannelOverwrites(channel.id);
       const byId = new Map(channelOverwrites.map((overwrite) => [overwrite.id, overwrite] as const));
-      const push = (targetId: string, targetType: "role" | "member", label: string, applied: { allow: string[]; deny: string[] }) => {
+      const push = (
+        targetId: string,
+        targetType: "role" | "member",
+        label: string,
+        applied: { allow: string[]; deny: string[] },
+      ) => {
         const current = byId.get(targetId) ?? null;
-        currentState.set(`${channel.id}:${targetId}`, current ? { allow: current.allow, deny: current.deny } : null);
+        currentState.set(
+          `${channel.id}:${targetId}`,
+          current ? { allow: current.allow, deny: current.deny } : null,
+        );
         const plan = snapshotTarget(targetId, targetType, label, applied, current);
-        overwrites.push({ ...plan, channelId: channel.id, channelName: channel.name, appliedAt: new Date().toISOString() });
+        overwrites.push({
+          ...plan,
+          channelId: channel.id,
+          channelName: channel.name,
+          appliedAt: new Date().toISOString(),
+        });
       };
 
       for (const target of targets) push(target.id, "role", target.label, { allow: [], deny: target.deny });
@@ -219,11 +254,15 @@ export class LockdownService {
         applied += 1;
       } catch (error) {
         failed += 1;
-        this.logger.error({ err: error, channelId: overwrite.channelId, targetId: overwrite.targetId }, "lockdown overwrite failed");
+        this.logger.error(
+          { err: error, channelId: overwrite.channelId, targetId: overwrite.targetId },
+          "lockdown overwrite failed",
+        );
       }
     }
 
-    const row = (await updateLockdownSnapshot(this.db, snapshot.id, { overwrites: snapshot.overwrites })) ?? snapshot;
+    const row =
+      (await updateLockdownSnapshot(this.db, snapshot.id, { overwrites: snapshot.overwrites })) ?? snapshot;
 
     await writeAuditLog(this.db, {
       actorId: input.actorId,
@@ -252,14 +291,24 @@ export class LockdownService {
               color: EMBED_COLORS.critical,
               fields: [
                 { name: "Channels", value: String(managed.length), inline: true },
-                { name: "Triggered by", value: input.actorId.startsWith("system:") ? input.actorId : `<@${input.actorId}>`, inline: true },
-                { name: "Result", value: failed > 0 ? `${applied} applied, ${failed} failed` : `${applied} applied`, inline: true },
+                {
+                  name: "Triggered by",
+                  value: input.actorId.startsWith("system:") ? input.actorId : `<@${input.actorId}>`,
+                  inline: true,
+                },
+                {
+                  name: "Result",
+                  value: failed > 0 ? `${applied} applied, ${failed} failed` : `${applied} applied`,
+                  inline: true,
+                },
               ],
             }),
           ],
         },
       })
-      .catch((error: unknown) => this.logger.error({ err: error, snapshotId: snapshot.id }, "lockdown notification failed"));
+      .catch((error: unknown) =>
+        this.logger.error({ err: error, snapshotId: snapshot.id }, "lockdown notification failed"),
+      );
 
     return { applied, failed, alreadyActive: false, snapshot: row };
   }
@@ -282,10 +331,12 @@ export class LockdownService {
         }
         const keep = (names: readonly string[], source: string[]): string[] =>
           source.filter((name) => !names.includes(name));
-        const allow = [...new Set([...keep(MANAGED_PERMISSIONS, existing.allow), ...overwrite.previous.allow])];
-        const deny = [...new Set([...keep(MANAGED_PERMISSIONS, existing.deny), ...overwrite.previous.deny])].filter(
-          (name) => !overwrite.previous.allow.includes(name),
-        );
+        const allow = [
+          ...new Set([...keep(MANAGED_PERMISSIONS, existing.allow), ...overwrite.previous.allow]),
+        ];
+        const deny = [
+          ...new Set([...keep(MANAGED_PERMISSIONS, existing.deny), ...overwrite.previous.deny]),
+        ].filter((name) => !overwrite.previous.allow.includes(name));
 
         if (allow.length === 0 && deny.length === 0) {
           await this.discord.deleteChannelOverwrite(
@@ -305,7 +356,10 @@ export class LockdownService {
         restored += 1;
       } catch (error) {
         failed += 1;
-        this.logger.error({ err: error, channelId: overwrite.channelId, targetId: overwrite.targetId }, "lockdown restore failed");
+        this.logger.error(
+          { err: error, channelId: overwrite.channelId, targetId: overwrite.targetId },
+          "lockdown restore failed",
+        );
       }
     }
     const row = await updateLockdownSnapshot(this.db, snapshot.id, {
@@ -340,13 +394,19 @@ export class LockdownService {
               color: EMBED_COLORS.success,
               fields: [
                 { name: "Restored", value: String(restored), inline: true },
-                { name: "Released by", value: input.actorId.startsWith("system:") ? input.actorId : `<@${input.actorId}>`, inline: true },
+                {
+                  name: "Released by",
+                  value: input.actorId.startsWith("system:") ? input.actorId : `<@${input.actorId}>`,
+                  inline: true,
+                },
               ],
             }),
           ],
         },
       })
-      .catch((error: unknown) => this.logger.error({ err: error, snapshotId: snapshot.id }, "lockdown notification failed"));
+      .catch((error: unknown) =>
+        this.logger.error({ err: error, snapshotId: snapshot.id }, "lockdown notification failed"),
+      );
     return { restored, failed, released: true, snapshot: row };
   }
 }
@@ -360,9 +420,4 @@ export class LockdownRestoreError extends Error {
     super(`Failed to restore ${failed} channel permission overwrite(s); lockdown remains active`);
     this.name = "LockdownRestoreError";
   }
-}
-
-/** Guards against locking the owner out through role overwrites. */
-export function assertLockdownAllowed(actorId: string, ownerDiscordId: string): void {
-  if (!isOwner(actorId, ownerDiscordId)) throw new ForbiddenError("Only the owner can perform this lockdown action");
 }

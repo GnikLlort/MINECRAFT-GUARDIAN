@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { listQuarantineRecords, listRaidIncidents, listSecurityEvents } from "@guardian/database";
 import type { Permission } from "@guardian/permissions";
-import { assertLockdownAllowed, type SecuritySettingName } from "@guardian/security";
+import { type SecuritySettingName } from "@guardian/security";
 import { AppError, NotFoundError } from "@guardian/shared";
 import {
+  activeGuildId,
   clientIp,
   guard,
   handle,
@@ -69,7 +70,7 @@ export function handleGetLockdown(request: Request, deps: RouteDeps): Promise<Re
   return handle(deps, async () => {
     const guarded = await guard(request, deps, { permission: "security.view" });
     if (isResponse(guarded)) return guarded;
-    const snapshot = await deps.services.lockdown.getActive(deps.services.config.discordGuildId);
+    const snapshot = await deps.services.lockdown.getActive(activeGuildId(guarded, deps.services));
     return json({ lockdown: snapshot });
   });
 }
@@ -82,17 +83,21 @@ const lockdownSchema = z.object({
 /** `POST /api/security/lockdown` — `{ action, reason }`. Owner only. */
 export function handleLockdown(request: Request, deps: RouteDeps): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "security.lockdown", mutation: true });
+    // Lockdown rewrites channel permissions, so it stays with the owner of
+    // this server — never with the platform owner of another deployment.
+    const guarded = await guard(request, deps, {
+      permission: "security.lockdown",
+      ownerOnly: true,
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     const actorId = guarded.session.discordId;
-    // Lockdown rewrites channel permissions, so it stays with the owner.
-    assertLockdownAllowed(actorId, deps.services.config.ownerDiscordId);
     const body = await readJson(request, lockdownSchema);
     const { services } = deps;
     if (body.action === "activate") {
       const verification = await services.security.get("verification");
       const activation = await services.lockdown.activate({
-        guildId: services.config.discordGuildId,
+        guildId: activeGuildId(guarded, services),
         reason: body.reason,
         actorId,
         config: await services.security.get("lockdown"),
@@ -101,7 +106,7 @@ export function handleLockdown(request: Request, deps: RouteDeps): Promise<Respo
       return json({ lockdown: activation.snapshot, applied: activation.applied, failed: activation.failed });
     }
     const release = await services.lockdown.release({
-      guildId: services.config.discordGuildId,
+      guildId: activeGuildId(guarded, services),
       actorId,
       reason: body.reason,
     });
@@ -196,7 +201,11 @@ const reviewSchema = z.object({
 /** `POST /api/security/verification` — staff decision on a held member. */
 export function handleReviewVerification(request: Request, deps: RouteDeps): Promise<Response> {
   return handle(deps, async () => {
-    const guarded = await guard(request, deps, { permission: "verification.manage", mutation: true });
+    const guarded = await guard(request, deps, {
+      permission: "verification.manage",
+      feature: "security.verification",
+      mutation: true,
+    });
     if (isResponse(guarded)) return guarded;
     const body = await readJson(request, reviewSchema);
     const record = await deps.services.verification.review({

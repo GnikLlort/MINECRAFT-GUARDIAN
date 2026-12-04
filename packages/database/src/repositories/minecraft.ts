@@ -7,6 +7,8 @@ import {
   serverIncidents,
   uptimeAggregates,
 } from "../schema/minecraft.js";
+import { tenants } from "../schema/tenant.js";
+import { requireTenantId } from "../tenant-scope.js";
 
 export type MinecraftServerRow = typeof minecraftServers.$inferSelect;
 export type ServerCheckRow = typeof serverChecks.$inferSelect;
@@ -47,9 +49,11 @@ export interface CreateServerInput {
 }
 
 export async function createServer(db: DbExecutor, input: CreateServerInput): Promise<MinecraftServerRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(minecraftServers)
     .values({
+      tenantId,
       name: input.name,
       edition: input.edition,
       address: input.address,
@@ -78,15 +82,35 @@ export async function createServer(db: DbExecutor, input: CreateServerInput): Pr
   return row;
 }
 
+/** Tenant and guild that own a server, without requiring an active scope. */
+export async function getServerTenantScope(
+  db: DbExecutor,
+  serverId: string,
+): Promise<{ tenantId: string; guildId: string } | null> {
+  const rows = await db
+    .select({ tenantId: minecraftServers.tenantId, guildId: tenants.guildId })
+    .from(minecraftServers)
+    .innerJoin(tenants, eq(tenants.id, minecraftServers.tenantId))
+    .where(eq(minecraftServers.id, serverId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
 export async function getServerById(db: Database, id: string): Promise<MinecraftServerRow | null> {
-  return (await db.query.minecraftServers.findFirst({ where: eq(minecraftServers.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.minecraftServers.findFirst({
+      where: and(eq(minecraftServers.id, id), eq(minecraftServers.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function listServers(
   db: Database,
   filters: { enabledOnly?: boolean; includeDeleted?: boolean; page: number; pageSize: number } = { page: 1, pageSize: 50 },
 ): Promise<{ items: MinecraftServerRow[]; total: number }> {
-  const conditions: SQL[] = [];
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [eq(minecraftServers.tenantId, tenantId)];
   if (filters.enabledOnly) conditions.push(eq(minecraftServers.enabled, true));
   if (!filters.includeDeleted) conditions.push(isNull(minecraftServers.deletedAt));
   const where = conditions.length > 0 ? and(...conditions) : undefined;
@@ -103,19 +127,26 @@ export async function listServers(
   return { items: rows, total: totalRow[0]?.value ?? 0 };
 }
 
-/** Servers that are enabled and due for a check at `now`. */
+/**
+ * Servers that are enabled and due for a check at `now`, across every active
+ * tenant. This is a system query: the dispatcher runs it in the platform scope
+ * and re-enters each server's tenant scope before acting on it.
+ */
 export async function listDueServers(db: Database, now = new Date()): Promise<MinecraftServerRow[]> {
   return db
-    .select()
+    .select({ server: minecraftServers })
     .from(minecraftServers)
+    .innerJoin(tenants, eq(tenants.id, minecraftServers.tenantId))
     .where(
       and(
+        eq(tenants.status, "active"),
         eq(minecraftServers.enabled, true),
         isNull(minecraftServers.deletedAt),
         sql`(${minecraftServers.lastCheckAt} IS NULL OR ${minecraftServers.lastCheckAt} <= ${new Date(now.getTime() - 1000)})`,
       ),
     )
-    .orderBy(asc(minecraftServers.name));
+    .orderBy(asc(minecraftServers.name))
+    .then((rows) => rows.map((row) => row.server));
 }
 
 export async function updateServer(
@@ -123,19 +154,27 @@ export async function updateServer(
   id: string,
   patch: Partial<typeof minecraftServers.$inferInsert>,
 ): Promise<MinecraftServerRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(minecraftServers)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(minecraftServers.id, id))
+    .where(and(eq(minecraftServers.id, id), eq(minecraftServers.tenantId, tenantId)))
     .returning();
   return rows[0] ?? null;
 }
 
 export async function softDeleteServer(db: DbExecutor, id: string): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(minecraftServers)
     .set({ deletedAt: new Date(), enabled: false, updatedAt: new Date() })
-    .where(and(eq(minecraftServers.id, id), isNull(minecraftServers.deletedAt)))
+    .where(
+      and(
+        eq(minecraftServers.id, id),
+        eq(minecraftServers.tenantId, tenantId),
+        isNull(minecraftServers.deletedAt),
+      ),
+    )
     .returning({ id: minecraftServers.id });
   return rows.length > 0;
 }
@@ -146,7 +185,10 @@ export async function softDeleteServer(db: DbExecutor, id: string): Promise<bool
  * called inside a transaction.
  */
 export async function lockServer(db: DbExecutor, id: string): Promise<void> {
-  await db.execute(sql`SELECT id FROM ${minecraftServers} WHERE ${minecraftServers.id} = ${id} FOR UPDATE`);
+  const tenantId = await requireTenantId(db);
+  await db.execute(
+    sql`SELECT id FROM ${minecraftServers} WHERE ${minecraftServers.id} = ${id} AND ${minecraftServers.tenantId} = ${tenantId} FOR UPDATE`,
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -170,9 +212,11 @@ export interface InsertCheckInput {
 }
 
 export async function insertCheck(db: DbExecutor, input: InsertCheckInput): Promise<ServerCheckRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(serverChecks)
     .values({
+      tenantId,
       serverId: input.serverId,
       checkedAt: input.checkedAt ?? new Date(),
       online: input.online,
@@ -197,7 +241,11 @@ export async function listChecks(
   db: Database,
   filters: { serverId: string; from?: Date; to?: Date; page: number; pageSize: number },
 ): Promise<{ items: ServerCheckRow[]; total: number }> {
-  const conditions: SQL[] = [eq(serverChecks.serverId, filters.serverId)];
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [
+    eq(serverChecks.tenantId, tenantId),
+    eq(serverChecks.serverId, filters.serverId),
+  ];
   if (filters.from) conditions.push(gte(serverChecks.checkedAt, filters.from));
   if (filters.to) conditions.push(lte(serverChecks.checkedAt, filters.to));
   const where = and(...conditions);
@@ -226,9 +274,14 @@ export interface UptimeSummary {
 }
 
 export async function summariseChecks(db: Database, serverId: string, since?: Date): Promise<UptimeSummary> {
+  const tenantId = await requireTenantId(db);
   const where = since
-    ? and(eq(serverChecks.serverId, serverId), gte(serverChecks.checkedAt, since))
-    : eq(serverChecks.serverId, serverId);
+    ? and(
+        eq(serverChecks.tenantId, tenantId),
+        eq(serverChecks.serverId, serverId),
+        gte(serverChecks.checkedAt, since),
+      )
+    : and(eq(serverChecks.tenantId, tenantId), eq(serverChecks.serverId, serverId));
   const rows = await db
     .select({
       totalChecks: count(),
@@ -254,6 +307,7 @@ export async function summariseChecks(db: Database, serverId: string, since?: Da
   };
 }
 
+/** Retention job across every tenant; must run in the platform scope. */
 export async function deleteChecksOlderThan(db: Database, cutoff: Date): Promise<number> {
   const rows = await db.delete(serverChecks).where(lte(serverChecks.checkedAt, cutoff)).returning({ id: serverChecks.id });
   return rows.length;
@@ -264,9 +318,14 @@ export async function deleteChecksOlderThan(db: Database, cutoff: Date): Promise
 /* -------------------------------------------------------------------------- */
 
 export async function getOpenIncident(db: Database, serverId: string): Promise<ServerIncidentRow | null> {
+  const tenantId = await requireTenantId(db);
   return (
     (await db.query.serverIncidents.findFirst({
-      where: and(eq(serverIncidents.serverId, serverId), eq(serverIncidents.status, "open")),
+      where: and(
+        eq(serverIncidents.tenantId, tenantId),
+        eq(serverIncidents.serverId, serverId),
+        eq(serverIncidents.status, "open"),
+      ),
       orderBy: [desc(serverIncidents.startedAt)],
     })) ?? null
   );
@@ -285,9 +344,11 @@ export async function createIncident(
     offlineNotificationKey?: string | null;
   },
 ): Promise<ServerIncidentRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(serverIncidents)
     .values({
+      tenantId,
       serverId: input.serverId,
       startedAt: input.startedAt,
       detectedAt: input.detectedAt,
@@ -308,10 +369,11 @@ export async function updateIncident(
   id: string,
   patch: Partial<typeof serverIncidents.$inferInsert>,
 ): Promise<ServerIncidentRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(serverIncidents)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(serverIncidents.id, id))
+    .where(and(eq(serverIncidents.id, id), eq(serverIncidents.tenantId, tenantId)))
     .returning();
   return rows[0] ?? null;
 }
@@ -320,7 +382,8 @@ export async function listIncidents(
   db: Database,
   filters: { serverId?: string; status?: ServerIncidentRow["status"]; from?: Date; to?: Date; page: number; pageSize: number },
 ): Promise<{ items: ServerIncidentRow[]; total: number }> {
-  const conditions: SQL[] = [];
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [eq(serverIncidents.tenantId, tenantId)];
   if (filters.serverId) conditions.push(eq(serverIncidents.serverId, filters.serverId));
   if (filters.status) conditions.push(eq(serverIncidents.status, filters.status));
   if (filters.from) conditions.push(gte(serverIncidents.startedAt, filters.from));
@@ -340,10 +403,11 @@ export async function listIncidents(
 }
 
 export async function countOpenIncidents(db: Database): Promise<number> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ value: count() })
     .from(serverIncidents)
-    .where(eq(serverIncidents.status, "open"));
+    .where(and(eq(serverIncidents.tenantId, tenantId), eq(serverIncidents.status, "open")));
   return rows[0]?.value ?? 0;
 }
 
@@ -355,7 +419,8 @@ export async function createMaintenanceWindow(
   db: DbExecutor,
   input: { serverId: string; title: string; startsAt: Date; endsAt: Date; suppressNotifications: boolean; createdBy: string },
 ): Promise<MaintenanceWindowRow> {
-  const rows = await db.insert(maintenanceWindows).values(input).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db.insert(maintenanceWindows).values({ ...input, tenantId }).returning();
   const row = rows[0];
   if (!row) throw new Error("createMaintenanceWindow returned no row");
   return row;
@@ -366,9 +431,11 @@ export async function getActiveMaintenanceWindow(
   serverId: string,
   now = new Date(),
 ): Promise<MaintenanceWindowRow | null> {
+  const tenantId = await requireTenantId(db);
   return (
     (await db.query.maintenanceWindows.findFirst({
       where: and(
+        eq(maintenanceWindows.tenantId, tenantId),
         eq(maintenanceWindows.serverId, serverId),
         lte(maintenanceWindows.startsAt, now),
         gte(maintenanceWindows.endsAt, now),
@@ -382,7 +449,11 @@ export async function listMaintenanceWindows(
   db: Database,
   filters: { serverId: string; page: number; pageSize: number },
 ): Promise<{ items: MaintenanceWindowRow[]; total: number }> {
-  const where = eq(maintenanceWindows.serverId, filters.serverId);
+  const tenantId = await requireTenantId(db);
+  const where = and(
+    eq(maintenanceWindows.tenantId, tenantId),
+    eq(maintenanceWindows.serverId, filters.serverId),
+  );
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -405,8 +476,10 @@ export async function listMaintenanceWindowsDue(db: Database, now = new Date()):
     .select({ window: maintenanceWindows })
     .from(maintenanceWindows)
     .innerJoin(minecraftServers, eq(maintenanceServersId(), minecraftServers.id))
+    .innerJoin(tenants, eq(tenants.id, maintenanceWindows.tenantId))
     .where(
       and(
+        eq(tenants.status, "active"),
         eq(minecraftServers.enabled, true),
         isNull(minecraftServers.deletedAt),
         or(
@@ -430,17 +503,22 @@ export async function markMaintenanceNotified(
   field: "started" | "ended",
   at = new Date(),
 ): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const patch = field === "started" ? { startedNotifiedAt: at } : { endedNotifiedAt: at };
   const rows = await db
     .update(maintenanceWindows)
     .set(patch)
-    .where(eq(maintenanceWindows.id, id))
+    .where(and(eq(maintenanceWindows.id, id), eq(maintenanceWindows.tenantId, tenantId)))
     .returning({ id: maintenanceWindows.id });
   return rows.length > 0;
 }
 
 export async function deleteMaintenanceWindow(db: DbExecutor, id: string): Promise<boolean> {
-  const rows = await db.delete(maintenanceWindows).where(eq(maintenanceWindows.id, id)).returning({ id: maintenanceWindows.id });
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .delete(maintenanceWindows)
+    .where(and(eq(maintenanceWindows.id, id), eq(maintenanceWindows.tenantId, tenantId)))
+    .returning({ id: maintenanceWindows.id });
   return rows.length > 0;
 }
 
@@ -468,9 +546,10 @@ export async function upsertUptimeAggregate(
     downtimeSeconds: number;
   },
 ): Promise<UptimeAggregateRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(uptimeAggregates)
-    .values(input)
+    .values({ ...input, tenantId })
     .onConflictDoUpdate({
       target: [uptimeAggregates.serverId, uptimeAggregates.granularity, uptimeAggregates.bucketStart],
       set: {
@@ -494,7 +573,9 @@ export async function listUptimeAggregates(
   db: Database,
   filters: { serverId: string; granularity: UptimeAggregateRow["granularity"]; from?: Date; to?: Date; limit?: number },
 ): Promise<UptimeAggregateRow[]> {
+  const tenantId = await requireTenantId(db);
   const conditions: SQL[] = [
+    eq(uptimeAggregates.tenantId, tenantId),
     eq(uptimeAggregates.serverId, filters.serverId),
     eq(uptimeAggregates.granularity, filters.granularity),
   ];
@@ -510,15 +591,26 @@ export async function listUptimeAggregates(
 
 /** Status counts across all enabled servers, for the overview page. */
 export async function countServersByStatus(db: Database): Promise<Record<string, number>> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ status: minecraftServers.status, value: count() })
     .from(minecraftServers)
-    .where(and(eq(minecraftServers.enabled, true), isNull(minecraftServers.deletedAt)))
+    .where(
+      and(
+        eq(minecraftServers.tenantId, tenantId),
+        eq(minecraftServers.enabled, true),
+        isNull(minecraftServers.deletedAt),
+      ),
+    )
     .groupBy(minecraftServers.status);
   return Object.fromEntries(rows.map((row) => [row.status, row.value]));
 }
 
 export async function listServersByIds(db: Database, ids: string[]): Promise<MinecraftServerRow[]> {
   if (ids.length === 0) return [];
-  return db.select().from(minecraftServers).where(inArray(minecraftServers.id, ids));
+  const tenantId = await requireTenantId(db);
+  return db
+    .select()
+    .from(minecraftServers)
+    .where(and(eq(minecraftServers.tenantId, tenantId), inArray(minecraftServers.id, ids)));
 }

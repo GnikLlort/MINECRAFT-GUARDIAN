@@ -1,16 +1,21 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import {
-  auditLogs,
-  dashboardSessions,
-  oauthStates,
-  users,
-  type Database,
-} from "@guardian/database";
+import { auditLogs, dashboardSessions, oauthStates, users, type Database } from "@guardian/database";
 import { DiscordOAuthClient } from "@guardian/discord";
 import { AuthorizationService, bootstrapOwner } from "@guardian/permissions";
-import { ExternalServiceError, ForbiddenError, UnauthorizedError, ValidationError, createLogger } from "@guardian/shared";
-import { AuthService, constantTimeEquals, hashToken, sanitizeRedirectPath } from "../../apps/dashboard/src/server/auth.js";
+import {
+  ExternalServiceError,
+  ForbiddenError,
+  UnauthorizedError,
+  ValidationError,
+  createLogger,
+} from "@guardian/shared";
+import {
+  AuthService,
+  constantTimeEquals,
+  hashToken,
+  sanitizeRedirectPath,
+} from "../../apps/dashboard/src/server/auth.js";
 import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
 
 const OWNER = "100000000000000001";
@@ -64,17 +69,29 @@ beforeEach(async () => {
       fetchCalls.push({ url, init });
       if (url.endsWith("/oauth2/token")) {
         if (oauth.tokenStatus !== 200) return json({ error: "invalid_grant" }, oauth.tokenStatus);
-        return json({ access_token: "access-token", expires_in: 604800, scope: "identify", token_type: "Bearer" });
+        return json({
+          access_token: "access-token",
+          expires_in: 604800,
+          scope: "identify",
+          token_type: "Bearer",
+        });
       }
       if (url.endsWith("/oauth2/token/revoke")) {
         oauth.revoked.push(String((init?.body as URLSearchParams).get("token")));
         return json({}, 200);
       }
+      if (url.endsWith("/users/@me/guilds")) {
+        return json([
+          { id: GUILD, name: "Test Guild", icon: null, owner: oauth.userId === OWNER, permissions: "32" },
+        ]);
+      }
       if (url.endsWith("/users/@me")) {
         return json({ id: oauth.userId, username: "staff", global_name: "Staff Member", avatar: "hash" });
       }
       if (url.includes("/users/@me/guilds/")) {
-        return oauth.member ? json({ roles: ["1"], nick: null, joined_at: "2026-01-01T00:00:00.000Z", pending: false }) : json({}, 404);
+        return oauth.member
+          ? json({ roles: ["1"], nick: null, joined_at: "2026-01-01T00:00:00.000Z", pending: false })
+          : json({}, 404);
       }
       return json({}, 404);
     },
@@ -91,8 +108,13 @@ beforeEach(async () => {
   });
 });
 
-async function login(overrides: { redirectPath?: string } = {}): Promise<Awaited<ReturnType<AuthService["completeLogin"]>>> {
-  const started = await auth.beginLogin({ redirectPath: overrides.redirectPath ?? "/", ipAddress: "203.0.113.10" });
+async function login(
+  overrides: { redirectPath?: string } = {},
+): Promise<Awaited<ReturnType<AuthService["completeLogin"]>>> {
+  const started = await auth.beginLogin({
+    redirectPath: overrides.redirectPath ?? "/",
+    ipAddress: "203.0.113.10",
+  });
   const state = new URL(started.authorizationUrl).searchParams.get("state") ?? "";
   return auth.completeLogin({ state, code: "auth-code", ipAddress: "203.0.113.10", userAgent: "vitest" });
 }
@@ -130,7 +152,12 @@ describe("beginLogin", () => {
 
     const rows = await db.select().from(oauthStates);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ stateHash: hashToken(started.state), purpose: "dashboard_login", redirectPath: "/moderation", consumedAt: null });
+    expect(rows[0]).toMatchObject({
+      stateHash: hashToken(started.state),
+      purpose: "dashboard_login",
+      redirectPath: "/moderation",
+      consumedAt: null,
+    });
     expect(rows[0]?.stateHash).not.toBe(started.state);
   });
 });
@@ -149,7 +176,12 @@ describe("completeLogin", () => {
     expect(oauth.revoked).toEqual(["access-token"]);
 
     const [row] = await db.select().from(dashboardSessions);
-    expect(row).toMatchObject({ tokenHash: hashToken(result.sessionToken), discordId: SUPPORT, csrfToken: result.csrfToken, ipAddress: "203.0.113.10" });
+    expect(row).toMatchObject({
+      tokenHash: hashToken(result.sessionToken),
+      discordId: SUPPORT,
+      csrfToken: result.csrfToken,
+      ipAddress: "203.0.113.10",
+    });
     expect(row?.tokenHash).not.toBe(result.sessionToken);
     expect(row?.expiresAt.getTime()).toBeGreaterThan(Date.now());
 
@@ -162,12 +194,15 @@ describe("completeLogin", () => {
     expect(audits[0]).toMatchObject({ actorId: SUPPORT, result: "success" });
   });
 
-  it("lets the owner in without a role row", async () => {
+  it("lets the owner in through the tenant membership, not the owner flag", async () => {
     oauth.userId = OWNER;
     const result = await login();
     expect(result.session.isOwner).toBe(true);
-    expect(result.session.roles).toEqual([]);
-    expect(result.session.permissions).toContain("system.manage");
+    // Inside a tenant the owner is bound by that tenant's role like everyone.
+    expect(result.session.roles).toEqual(["ADMINISTRATOR"]);
+    expect(result.session.permissions).toContain("tenant.manage");
+    expect(result.session.permissions).not.toContain("platform.manage");
+    expect(result.session.permissions).not.toContain("system.manage");
   });
 
   it("consumes the state exactly once", async () => {
@@ -180,9 +215,15 @@ describe("completeLogin", () => {
   });
 
   it("rejects unknown, short and foreign-purpose states", async () => {
-    await expect(auth.completeLogin({ state: "unknown-state-value-0000", code: "auth-code" })).rejects.toBeInstanceOf(UnauthorizedError);
-    await expect(auth.completeLogin({ state: "short", code: "auth-code" })).rejects.toBeInstanceOf(UnauthorizedError);
-    await expect(auth.completeLogin({ state: "unknown-state-value-0000", code: "" })).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      auth.completeLogin({ state: "unknown-state-value-0000", code: "auth-code" }),
+    ).rejects.toBeInstanceOf(UnauthorizedError);
+    await expect(auth.completeLogin({ state: "short", code: "auth-code" })).rejects.toBeInstanceOf(
+      UnauthorizedError,
+    );
+    await expect(auth.completeLogin({ state: "unknown-state-value-0000", code: "" })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
 
     const state = "verification-state-value-000000";
     await db.insert(oauthStates).values({
@@ -206,21 +247,22 @@ describe("completeLogin", () => {
     await expect(auth.completeLogin({ state, code: "auth-code" })).rejects.toBeInstanceOf(UnauthorizedError);
   });
 
-  it("requires guild membership", async () => {
+  it("signs in without guild membership but grants no dashboard permission", async () => {
+    // Public install flow: any Discord account may sign in and add the bot.
     oauth.member = false;
-    await expect(login()).rejects.toBeInstanceOf(ForbiddenError);
-    expect(await db.select().from(dashboardSessions)).toHaveLength(0);
-    const [audit] = await db.select().from(auditLogs).where(eq(auditLogs.action, "auth.login"));
-    expect(audit?.metadata).toMatchObject({ reason: "not_a_member" });
+    const result = await login();
+    expect(result.session.isOwner).toBe(false);
+    expect(result.session.permissions).not.toContain("dashboard.view");
+    expect(await db.select().from(dashboardSessions)).toHaveLength(1);
   });
 
-  it("requires a staff role with dashboard access", async () => {
+  it("gives a member without a staff role no dashboard permission", async () => {
     await authz.assignRole({ discordId: MEMBER, role: "MEMBER", assignedBy: OWNER });
     oauth.userId = MEMBER;
-    await expect(login()).rejects.toBeInstanceOf(ForbiddenError);
-    const [audit] = await db.select().from(auditLogs).where(eq(auditLogs.action, "auth.login"));
-    expect(audit?.metadata).toMatchObject({ reason: "no_dashboard_access", roles: ["MEMBER"] });
-    expect(await db.select().from(dashboardSessions)).toHaveLength(0);
+    const result = await login();
+    expect(result.session.isOwner).toBe(false);
+    expect(result.session.permissions).not.toContain("dashboard.view");
+    expect(await db.select().from(dashboardSessions)).toHaveLength(1);
   });
 
   it("propagates an OAuth failure and audits it", async () => {
@@ -285,8 +327,9 @@ describe("sessions", () => {
     expect(() => auth.requirePermission(session, "dashboard.view")).not.toThrow();
     expect(() => auth.requirePermission(session, "security.manage")).toThrow(ForbiddenError);
 
+    // The `isOwner` flag unlocks /platform, never a tenant permission.
     const ownerSession = { ...session, isOwner: true };
-    expect(() => auth.requirePermission(ownerSession, "security.manage")).not.toThrow();
+    expect(() => auth.requirePermission(ownerSession, "security.manage")).toThrow(ForbiddenError);
   });
 
   it("revokes every session of an account", async () => {
@@ -305,7 +348,11 @@ describe("sessions", () => {
     expect(await auth.authenticate(result.sessionToken)).not.toBeNull();
     await bootstrapOwner(db, { ownerDiscordId: OWNER, discordGuildId: GUILD }, { actor: "console" });
     await db.update(dashboardSessions).set({ discordId: OWNER });
-    await bootstrapOwner(db, { ownerDiscordId: "100000000000000002", discordGuildId: GUILD }, { actor: "console" });
+    await bootstrapOwner(
+      db,
+      { ownerDiscordId: "100000000000000002", discordGuildId: GUILD },
+      { actor: "console" },
+    );
     expect(await auth.authenticate(result.sessionToken)).toBeNull();
     const [row] = await db.select().from(dashboardSessions);
     expect(row?.revokedReason).toBe("ownership_change");

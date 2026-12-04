@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
+import { tenantRef } from "./tenant.js";
 import {
   bigint,
-  bigserial,
   boolean,
   check,
   index,
@@ -96,7 +96,14 @@ export const tickets = pgTable(
   "tickets",
   {
     id: uuid("id").defaultRandom().primaryKey(),
-    number: bigserial("number", { mode: "number" }).notNull().unique(),
+    tenantId: tenantRef(),
+    /**
+     * Per-tenant ticket number. The column intentionally has no sequence: a
+     * BEFORE INSERT trigger assigns MAX(number) + 1 for the row's tenant under
+     * an advisory lock, so numbering restarts at 1 for every tenant and never
+     * reveals another tenant's volume.
+     */
+    number: bigint("number", { mode: "number" }).notNull().default(sql`NULL`),
     guildId: text("guild_id").notNull(),
     type: ticketTypeEnum("type").notNull(),
     status: ticketStatusEnum("status").notNull().default("open"),
@@ -122,6 +129,7 @@ export const tickets = pgTable(
     index("tickets_status_idx").on(table.status, table.lastActivityAt),
     index("tickets_owner_idx").on(table.ownerDiscordId),
     index("tickets_channel_idx").on(table.channelId),
+    uniqueIndex("tickets_tenant_number_uniq").on(table.tenantId, table.number),
   ],
 );
 
@@ -129,6 +137,7 @@ export const ticketMessages = pgTable(
   "ticket_messages",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     ticketId: uuid("ticket_id")
       .notNull()
       .references(() => tickets.id, { onDelete: "cascade" }),
@@ -147,6 +156,7 @@ export const ticketEvents = pgTable(
   "ticket_events",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     ticketId: uuid("ticket_id")
       .notNull()
       .references(() => tickets.id, { onDelete: "cascade" }),
@@ -166,6 +176,7 @@ export const roleConfig = pgTable(
   "role_config",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     type: roleConfigTypeEnum("type").notNull(),
     roleId: text("role_id").notNull(),
@@ -189,6 +200,7 @@ export const temporaryRoles = pgTable(
   "temporary_roles",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     discordId: text("discord_id").notNull(),
     roleId: text("role_id").notNull(),
     assignedBy: text("assigned_by").notNull(),
@@ -212,6 +224,7 @@ export const giveaways = pgTable(
   "giveaways",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     channelId: text("channel_id").notNull(),
     messageId: text("message_id"),
@@ -238,6 +251,7 @@ export const giveawayEntries = pgTable(
   "giveaway_entries",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     giveawayId: uuid("giveaway_id")
       .notNull()
       .references(() => giveaways.id, { onDelete: "cascade" }),
@@ -252,6 +266,7 @@ export const suggestions = pgTable(
   "suggestions",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     channelId: text("channel_id"),
     messageId: text("message_id"),
@@ -276,6 +291,7 @@ export const suggestions = pgTable(
 export const suggestionVotes = pgTable(
   "suggestion_votes",
   {
+    tenantId: tenantRef(),
     suggestionId: uuid("suggestion_id")
       .notNull()
       .references(() => suggestions.id, { onDelete: "cascade" }),
@@ -294,6 +310,7 @@ export const polls = pgTable(
   "polls",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     channelId: text("channel_id").notNull(),
     messageId: text("message_id"),
@@ -314,6 +331,7 @@ export const pollVotes = pgTable(
   "poll_votes",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     pollId: uuid("poll_id")
       .notNull()
       .references(() => polls.id, { onDelete: "cascade" }),
@@ -328,6 +346,7 @@ export const events = pgTable(
   "events",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     channelId: text("channel_id"),
     messageId: text("message_id"),
@@ -355,7 +374,8 @@ export const levelProfiles = pgTable(
   "level_profiles",
   {
     id: uuid("id").defaultRandom().primaryKey(),
-    discordId: text("discord_id").notNull().unique(),
+    tenantId: tenantRef(),
+    discordId: text("discord_id").notNull(),
     xp: bigint("xp", { mode: "number" }).notNull().default(0),
     level: integer("level").notNull().default(0),
     messageCount: bigint("message_count", { mode: "number" }).notNull().default(0),
@@ -364,7 +384,10 @@ export const levelProfiles = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index("level_profiles_leaderboard_idx").on(table.level, table.xp)],
+  (table) => [
+    uniqueIndex("level_profiles_tenant_discord_uniq").on(table.tenantId, table.discordId),
+    index("level_profiles_leaderboard_idx").on(table.tenantId, table.level, table.xp),
+  ],
 );
 
 /* -------------------------------------------------------------------------- */
@@ -375,7 +398,8 @@ export const economyAccounts = pgTable(
   "economy_accounts",
   {
     id: uuid("id").defaultRandom().primaryKey(),
-    discordId: text("discord_id").notNull().unique(),
+    tenantId: tenantRef(),
+    discordId: text("discord_id").notNull(),
     balance: bigint("balance", { mode: "number" }).notNull().default(0),
     lifetimeEarned: bigint("lifetime_earned", { mode: "number" }).notNull().default(0),
     lifetimeSpent: bigint("lifetime_spent", { mode: "number" }).notNull().default(0),
@@ -385,6 +409,7 @@ export const economyAccounts = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    uniqueIndex("economy_accounts_tenant_discord_uniq").on(table.tenantId, table.discordId),
     check("economy_accounts_balance_non_negative", sql`${table.balance} >= 0`),
     check("economy_accounts_balance_max", sql`${table.balance} <= ${sql.raw(String(ECONOMY_MAX_BALANCE))}`),
   ],
@@ -394,6 +419,7 @@ export const economyTransactions = pgTable(
   "economy_transactions",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     accountId: uuid("account_id")
       .notNull()
       .references(() => economyAccounts.id, { onDelete: "cascade" }),
@@ -406,19 +432,23 @@ export const economyTransactions = pgTable(
     referenceType: text("reference_type"),
     referenceId: text("reference_id"),
     /** Guarantees a credit/debit is applied at most once. */
-    idempotencyKey: text("idempotency_key").notNull().unique(),
+    idempotencyKey: text("idempotency_key").notNull(),
     reason: text("reason"),
     createdBy: text("created_by").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index("economy_transactions_discord_idx").on(table.discordId, table.createdAt)],
+  (table) => [
+    uniqueIndex("economy_transactions_idempotency_uniq").on(table.tenantId, table.idempotencyKey),
+    index("economy_transactions_discord_idx").on(table.tenantId, table.discordId, table.createdAt),
+  ],
 );
 
 export const shopItems = pgTable(
   "shop_items",
   {
     id: uuid("id").defaultRandom().primaryKey(),
-    name: text("name").notNull().unique(),
+    tenantId: tenantRef(),
+    name: text("name").notNull(),
     description: text("description"),
     price: bigint("price", { mode: "number" }).notNull(),
     type: shopItemTypeEnum("type").notNull(),
@@ -429,13 +459,17 @@ export const shopItems = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [check("shop_items_price_non_negative", sql`${table.price} >= 0`)],
+  (table) => [
+    uniqueIndex("shop_items_tenant_name_uniq").on(table.tenantId, table.name),
+    check("shop_items_price_non_negative", sql`${table.price} >= 0`),
+  ],
 );
 
 export const inventoryItems = pgTable(
   "inventory_items",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     discordId: text("discord_id").notNull(),
     itemId: uuid("item_id")
       .notNull()
@@ -444,7 +478,7 @@ export const inventoryItems = pgTable(
     acquiredAt: timestamp("acquired_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    uniqueIndex("inventory_items_uniq").on(table.discordId, table.itemId),
+    uniqueIndex("inventory_items_uniq").on(table.tenantId, table.discordId, table.itemId),
     check("inventory_items_quantity_positive", sql`${table.quantity} > 0`),
   ],
 );
@@ -460,7 +494,8 @@ export interface AchievementCondition {
 
 export const achievements = pgTable("achievements", {
   id: uuid("id").defaultRandom().primaryKey(),
-  key: text("key").notNull().unique(),
+    tenantId: tenantRef(),
+  key: text("key").notNull(),
   name: text("name").notNull(),
   description: text("description").notNull(),
   icon: text("icon"),
@@ -469,28 +504,30 @@ export const achievements = pgTable("achievements", {
   rewardRoleId: text("reward_role_id"),
   enabled: boolean("enabled").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+}, (table) => [uniqueIndex("achievements_tenant_key_uniq").on(table.tenantId, table.key)]);
 
 export const memberAchievements = pgTable(
   "member_achievements",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     discordId: text("discord_id").notNull(),
     achievementId: uuid("achievement_id")
       .notNull()
       .references(() => achievements.id, { onDelete: "cascade" }),
     grantedAt: timestamp("granted_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [uniqueIndex("member_achievements_uniq").on(table.discordId, table.achievementId)],
+  (table) => [uniqueIndex("member_achievements_uniq").on(table.tenantId, table.discordId, table.achievementId)],
 );
 
 export const starboardEntries = pgTable(
   "starboard_entries",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     sourceChannelId: text("source_channel_id").notNull(),
-    sourceMessageId: text("source_message_id").notNull().unique(),
+    sourceMessageId: text("source_message_id").notNull(),
     starboardChannelId: text("starboard_channel_id"),
     starboardMessageId: text("starboard_message_id"),
     authorDiscordId: text("author_discord_id").notNull(),
@@ -498,13 +535,17 @@ export const starboardEntries = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index("starboard_entries_author_idx").on(table.authorDiscordId)],
+  (table) => [
+    uniqueIndex("starboard_entries_tenant_message_uniq").on(table.tenantId, table.sourceMessageId),
+    index("starboard_entries_author_idx").on(table.tenantId, table.authorDiscordId),
+  ],
 );
 
 export const memberBirthdays = pgTable(
   "member_birthdays",
   {
-    discordId: text("discord_id").primaryKey(),
+    tenantId: tenantRef(),
+    discordId: text("discord_id").notNull(),
     month: integer("month").notNull(),
     day: integer("day").notNull(),
     year: integer("year"),
@@ -512,6 +553,7 @@ export const memberBirthdays = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    primaryKey({ columns: [table.tenantId, table.discordId] }),
     check("member_birthdays_month_range", sql`${table.month} BETWEEN 1 AND 12`),
     check("member_birthdays_day_range", sql`${table.day} BETWEEN 1 AND 31`),
     index("member_birthdays_month_day_idx").on(table.month, table.day),
@@ -522,6 +564,7 @@ export const scheduledAnnouncements = pgTable(
   "scheduled_announcements",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     channelId: text("channel_id").notNull(),
     content: text("content").notNull(),

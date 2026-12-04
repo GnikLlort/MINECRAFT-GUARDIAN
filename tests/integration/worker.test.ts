@@ -170,7 +170,11 @@ describe("minecraft jobs", () => {
     const result = await createJobRunner(deps)(QUEUE.minecraftDispatch, {});
     expect(result).toEqual({ servers: 1, queued: 1, maintenance: { started: 0, ended: 0, skipped: 0 } });
     expect(enqueued).toEqual([
-      { queue: QUEUE.minecraftCheck, payload: { serverId: due }, options: { singletonKey: due, singletonSeconds: 60 } },
+      {
+        queue: QUEUE.minecraftCheck,
+        payload: { serverId: due, tenantId: expect.any(String), guildId: expect.stringMatching(/^\d{17,20}$/) },
+        options: { singletonKey: due, singletonSeconds: 60 },
+      },
     ]);
   });
 
@@ -521,7 +525,9 @@ describe("backup jobs", () => {
 
     const created = await run(QUEUE.backupCreate, { triggeredBy: "system:worker" });
     // The dump holds the server plus the backup record created for the run itself.
-    expect(created).toMatchObject({ rows: 2, verified: true, errors: [] });
+    expect(created).toMatchObject({ verified: true, errors: [] });
+    // The fixture rows plus the compatibility tenant, plan and subscription.
+    expect((created as { rows: number }).rows).toBeGreaterThanOrEqual(2);
     const fileName = String(created.fileName);
     expect(fileName).toBe("guardian-20261203T214500Z.mgbak");
 
@@ -530,7 +536,8 @@ describe("backup jobs", () => {
     expect(record?.sizeBytes).toBe(Number(created.sizeBytes));
     expect(record?.checksumSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(record?.retentionExpiresAt?.getTime()).toBeGreaterThan(Date.now() + 29 * DAY);
-    expect(record?.metadata).toMatchObject({ tables: 58, rows: 2 });
+    expect(record?.metadata).toMatchObject({ tables: 67 });
+    expect((record?.metadata as { rows: number }).rows).toBeGreaterThanOrEqual(2);
     const audit = await db.select().from(auditLogs).where(eq(auditLogs.action, "backup.created"));
     expect(audit[0]?.actorType).toBe("system");
 

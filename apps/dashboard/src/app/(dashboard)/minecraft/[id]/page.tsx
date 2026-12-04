@@ -4,7 +4,7 @@ import { ActionButton } from "@/components/ActionButton";
 import { ServerSettingsForm, type ChannelChoice, type ServerSettings } from "@/components/ServerSettingsForm";
 import { Badge, BarChart, Card, Denied, Empty, Mono, PageHeader, Stat, Table, Td, Th, statusTone } from "@/components/ui";
 import { formatDate, formatDuration, formatNumber, formatPercent } from "@/lib/format";
-import { can, requirePageSession } from "@/server/page";
+import { can, requirePageSession, isTenantOwner } from "@/server/page";
 
 export const dynamic = "force-dynamic";
 
@@ -31,7 +31,7 @@ export default async function MinecraftServerPage({ params }: { params: Promise<
   ]);
 
   let channels: ChannelChoice[] = [];
-  if (session.isOwner) {
+  if (isTenantOwner(session)) {
     try {
       const snapshot = await services.channelDirectory.snapshot();
       channels = snapshot.channels
@@ -85,7 +85,7 @@ export default async function MinecraftServerPage({ params }: { params: Promise<
         {!server.enabled && <Badge>disabled</Badge>}
         {stale && <Badge tone="warning">stale: no recent check</Badge>}
         {maintenanceWindow !== null && <Badge tone="info">maintenance: {maintenanceWindow.title}</Badge>}
-        {session.isOwner && <ActionButton label="Check now" url={`/api/minecraft/servers/${server.id}/check`} />}
+        {isTenantOwner(session) && <ActionButton label="Check now" url={`/api/minecraft/servers/${server.id}/check`} />}
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -221,7 +221,7 @@ export default async function MinecraftServerPage({ params }: { params: Promise<
       </div>
 
       <div className="mt-6">
-        {session.isOwner ? (
+        {isTenantOwner(session) ? (
           <ServerSettingsForm key={server.updatedAt.toISOString()} server={settings} channels={channels} />
         ) : (
           <p className="text-sm text-slate-500">Only the server owner can change this server.</p>

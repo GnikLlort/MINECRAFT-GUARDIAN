@@ -8,11 +8,17 @@ import {
   pollVotes,
   type Database,
 } from "@guardian/database";
-import { CommunityConfigSchema, EconomyService, EngagementService, levelForXp, xpForLevel } from "@guardian/community";
+import {
+  CommunityConfigSchema,
+  EconomyService,
+  EngagementService,
+  levelForXp,
+  xpForLevel,
+} from "@guardian/community";
 import { ExternalServiceError, NotFoundError, ValidationError, createLogger } from "@guardian/shared";
 import { NotificationRouter, NotificationService } from "@guardian/notifications";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
-import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
+import { TEST_TENANT_ID, createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
 
 const OWNER = "100000000000000001";
 const ALICE = "500000000000000005";
@@ -44,7 +50,13 @@ afterAll(async () => {
 beforeEach(async () => {
   await testDb.reset();
   current = new Date("2026-02-01T12:00:00.000Z");
-  discord = new FakeDiscordGateway({ id: GUILD, name: "Test Guild", ownerId: OWNER, memberCount: 5, iconUrl: null });
+  discord = new FakeDiscordGateway({
+    id: GUILD,
+    name: "Test Guild",
+    ownerId: OWNER,
+    memberCount: 5,
+    iconUrl: null,
+  });
   discord.addChannel({ id: GENERAL, name: "general", type: 0 });
   discord.addChannel({ id: ANNOUNCE, name: "announcements", type: 0 });
   settings = new SettingsRepository(db, 0);
@@ -55,10 +67,21 @@ beforeEach(async () => {
     settings,
     logger,
     guildId: GUILD,
-    dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
+    dispatcher: new NotificationRouter({
+      db,
+      notifications: new NotificationService(db, discord, logger),
+      logger,
+    }),
     now: () => current,
     onReward: async ({ discordId, amount, idempotencyKey, reason }) => {
-      await economy.credit({ discordId, amount, type: "reward", idempotencyKey, createdBy: "system:levels", reason });
+      await economy.credit({
+        discordId,
+        amount,
+        type: "reward",
+        idempotencyKey,
+        createdBy: "system:levels",
+        reason,
+      });
     },
   });
 });
@@ -85,7 +108,15 @@ describe("message XP", () => {
   beforeEach(async () => {
     await settings.set(
       "community.config",
-      { levels: { xpPerMessageMin: 25, xpPerMessageMax: 25, cooldownSeconds: 60, levelUpCoins: 100, announceChannelId: ANNOUNCE } },
+      {
+        levels: {
+          xpPerMessageMin: 25,
+          xpPerMessageMax: 25,
+          cooldownSeconds: 60,
+          levelUpCoins: 100,
+          announceChannelId: ANNOUNCE,
+        },
+      },
       CommunityConfigSchema,
       OWNER,
     );
@@ -135,7 +166,11 @@ describe("message XP", () => {
       settings,
       logger,
       guildId: GUILD,
-      dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
+      dispatcher: new NotificationRouter({
+        db,
+        notifications: new NotificationService(db, discord, logger),
+        logger,
+      }),
       now: () => current,
       onReward: async () => {
         throw new ExternalServiceError("ledger down");
@@ -168,6 +203,7 @@ describe("achievements", () => {
     const inserted = await db
       .insert(achievements)
       .values({
+        tenantId: TEST_TENANT_ID,
         key: "first_message",
         name: "First words",
         description: "Send a message",
@@ -191,11 +227,22 @@ describe("achievements", () => {
 describe("polls", () => {
   it("validates the question and options", async () => {
     const base = { channelId: GENERAL, multipleChoice: false, anonymous: false, createdBy: OWNER };
-    await expect(engagement.createPoll({ ...base, question: "hi", options: ["a", "b"] })).rejects.toBeInstanceOf(ValidationError);
-    await expect(engagement.createPoll({ ...base, question: "Lunch?", options: ["a"] })).rejects.toBeInstanceOf(ValidationError);
-    await expect(engagement.createPoll({ ...base, question: "Lunch?", options: ["a", "A"] })).rejects.toBeInstanceOf(ValidationError);
     await expect(
-      engagement.createPoll({ ...base, question: "Lunch?", options: ["a", "b"], endsAt: new Date("2020-01-01T00:00:00Z") }),
+      engagement.createPoll({ ...base, question: "hi", options: ["a", "b"] }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      engagement.createPoll({ ...base, question: "Lunch?", options: ["a"] }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      engagement.createPoll({ ...base, question: "Lunch?", options: ["a", "A"] }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      engagement.createPoll({
+        ...base,
+        question: "Lunch?",
+        options: ["a", "b"],
+        endsAt: new Date("2020-01-01T00:00:00Z"),
+      }),
     ).rejects.toBeInstanceOf(ValidationError);
   });
 
@@ -213,18 +260,35 @@ describe("polls", () => {
       { id: "opt2", label: "Bedrock" },
     ]);
 
-    expect(await engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt1"] })).toEqual({ opt1: 1 });
-    expect(await engagement.vote({ pollId: poll.id, discordId: BOB, optionIds: ["opt2"] })).toEqual({ opt1: 1, opt2: 1 });
+    expect(await engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt1"] })).toEqual({
+      opt1: 1,
+    });
+    expect(await engagement.vote({ pollId: poll.id, discordId: BOB, optionIds: ["opt2"] })).toEqual({
+      opt1: 1,
+      opt2: 1,
+    });
     // Alice changes her mind.
-    expect(await engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt2"] })).toEqual({ opt2: 2 });
+    expect(await engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt2"] })).toEqual({
+      opt2: 2,
+    });
     expect(await db.select().from(pollVotes)).toHaveLength(2);
 
-    await expect(engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt1", "opt2"] })).rejects.toBeInstanceOf(ValidationError);
-    await expect(engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt9"] })).rejects.toBeInstanceOf(ValidationError);
-    await expect(engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: [] })).rejects.toBeInstanceOf(ValidationError);
-    await expect(engagement.vote({ pollId: "00000000-0000-4000-8000-000000000000", discordId: ALICE, optionIds: ["opt1"] })).rejects.toBeInstanceOf(
-      NotFoundError,
-    );
+    await expect(
+      engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt1", "opt2"] }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt9"] }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: [] }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      engagement.vote({
+        pollId: "00000000-0000-4000-8000-000000000000",
+        discordId: ALICE,
+        optionIds: ["opt1"],
+      }),
+    ).rejects.toBeInstanceOf(NotFoundError);
   });
 
   it("allows several options on a multiple-choice poll", async () => {
@@ -236,7 +300,9 @@ describe("polls", () => {
       anonymous: true,
       createdBy: OWNER,
     });
-    expect(await engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt1", "opt3", "opt1"] })).toEqual({ opt1: 1, opt3: 1 });
+    expect(
+      await engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt1", "opt3", "opt1"] }),
+    ).toEqual({ opt1: 1, opt3: 1 });
   });
 
   it("rejects votes after the deadline or once closed", async () => {
@@ -251,20 +317,40 @@ describe("polls", () => {
       endsAt,
     });
     current = new Date(endsAt.getTime() + 1);
-    await expect(engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt1"] })).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt1"] }),
+    ).rejects.toBeInstanceOf(ValidationError);
 
     const closed = await engagement.closePoll(poll.id);
     expect(closed.poll.status).toBe("closed");
-    await expect(engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt1"] })).rejects.toBeInstanceOf(ValidationError);
-    await expect(engagement.closePoll("00000000-0000-4000-8000-000000000000")).rejects.toBeInstanceOf(NotFoundError);
+    await expect(
+      engagement.vote({ pollId: poll.id, discordId: ALICE, optionIds: ["opt1"] }),
+    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(engagement.closePoll("00000000-0000-4000-8000-000000000000")).rejects.toBeInstanceOf(
+      NotFoundError,
+    );
   });
 });
 
 describe("reaction roles", () => {
   it("finds enabled role options for a message", async () => {
     const messageId = "700000000000000001";
-    await createRoleConfig(db, { guildId: GUILD, type: "reaction", roleId: ROLE, label: "Notify", emoji: "🔔", channelId: GENERAL, messageId });
-    await createRoleConfig(db, { guildId: GUILD, type: "reaction", roleId: "400000000000000005", label: "Other", messageId: "700000000000000002" });
+    await createRoleConfig(db, {
+      guildId: GUILD,
+      type: "reaction",
+      roleId: ROLE,
+      label: "Notify",
+      emoji: "🔔",
+      channelId: GENERAL,
+      messageId,
+    });
+    await createRoleConfig(db, {
+      guildId: GUILD,
+      type: "reaction",
+      roleId: "400000000000000005",
+      label: "Other",
+      messageId: "700000000000000002",
+    });
     expect((await engagement.rolesForMessage(messageId)).map((row) => row.label)).toEqual(["Notify"]);
     expect(await engagement.rolesForMessage("700000000000000002")).toHaveLength(1);
   });
@@ -279,7 +365,11 @@ describe("reward wiring", () => {
       settings,
       logger,
       guildId: GUILD,
-      dispatcher: new NotificationRouter({ db, notifications: new NotificationService(db, discord, logger), logger }),
+      dispatcher: new NotificationRouter({
+        db,
+        notifications: new NotificationService(db, discord, logger),
+        logger,
+      }),
       now: () => current,
       onReward,
     });

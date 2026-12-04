@@ -3,10 +3,9 @@ import { createDatabase } from "@guardian/database";
 import { DiscordRestGateway } from "@guardian/discord";
 import { bootstrapOwner } from "@guardian/permissions";
 import { createHealthServer, createLogger, type HealthCheck } from "@guardian/shared";
+import { Events } from "discord.js";
 import { attachHandlers, createClient, registerCommands } from "./client.js";
-import { createBotContext } from "./context.js";
-import { createEventHandlers } from "./events.js";
-import { CommandRouter } from "./router.js";
+import { BotRuntime } from "./runtime.js";
 
 /** How often the in-memory raid and spam settings are re-read. */
 const CONFIG_REFRESH_MS = 60_000;
@@ -28,7 +27,14 @@ async function main(): Promise<void> {
     { actor: "system", logger },
   );
 
-  const discord = new DiscordRestGateway({ token: config.discordToken, guildId: config.discordGuildId, logger });
+  const discord = new DiscordRestGateway({
+    token: config.discordToken,
+    // The guild is resolved per call from the active tenant scope.
+    guildId: () => {
+      throw new Error("Discord guild id must be resolved from a tenant context");
+    },
+    logger,
+  });
   const client = createClient({ enableMessageContentIntent: config.enableMessageContentIntent });
   await client.login(config.discordToken);
   const botUserId = client.user?.id;
@@ -38,28 +44,46 @@ async function main(): Promise<void> {
     const count = await registerCommands({
       token: config.discordToken,
       clientId: config.discordClientId,
-      guildId: config.discordGuildId,
+      // Global commands work in every server the bot joins. A legacy
+      // single-guild deployment can still pin them with DISCORD_GUILD_ID.
+      guildId: config.discordGuildId || null,
     });
     logger.info({ commands: count }, "slash commands registered");
   }
 
-  const ctx = await createBotContext({
+  const runtime = new BotRuntime({
     db: database.db,
     discord,
     logger,
-    guildId: config.discordGuildId,
     ownerDiscordId: config.ownerDiscordId,
     publicBaseUrl: config.appUrl,
     expectedHostname: config.appHostname,
-    // The bot never validates a CAPTCHA; that happens on the dashboard.
-    turnstileSecretKey: "",
     botUserId,
     messageContentIntent: config.enableMessageContentIntent,
   });
-  attachHandlers(client, { ctx, router: new CommandRouter(ctx), handlers: createEventHandlers(ctx) });
+  attachHandlers(client, { runtime });
+
+  // Server provisioning is event driven. It never trusts a browser: the guild
+  // object comes from Discord's gateway.
+  client.on(Events.GuildCreate, (guild) => {
+    void runtime
+      .provision({
+        guildId: guild.id,
+        name: guild.name,
+        iconUrl: guild.iconURL(),
+        ownerId: guild.ownerId,
+        memberCount: guild.memberCount,
+      })
+      .catch((error: unknown) => logger.error({ err: error, guildId: guild.id }, "tenant provisioning failed"));
+  });
+  client.on(Events.GuildDelete, (guild) => {
+    void runtime
+      .recordRemoval(guild.id)
+      .catch((error: unknown) => logger.error({ err: error, guildId: guild.id }, "recording bot removal failed"));
+  });
 
   const refresh = setInterval(() => {
-    void ctx.refreshConfig().catch((error: unknown) => logger.error({ err: error }, "security config refresh failed"));
+    void runtime.refreshAll().catch((error: unknown) => logger.error({ err: error }, "security config refresh failed"));
   }, CONFIG_REFRESH_MS);
   refresh.unref();
 

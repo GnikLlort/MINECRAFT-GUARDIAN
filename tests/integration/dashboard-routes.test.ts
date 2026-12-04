@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,8 @@ import {
   createDatabase,
   memberVerification,
   moderationCases,
+  ensureTenant,
+  tenantFeatureEntitlements,
   type Database,
 } from "@guardian/database";
 import { DiscordOAuthClient } from "@guardian/discord";
@@ -112,8 +115,14 @@ import {
   handleVerificationSession,
   handleVerificationStart,
 } from "../../apps/dashboard/src/server/routes/verification.js";
+import {
+  handlePlatformPlans,
+  handlePlatformTenant,
+  handlePlatformTenants,
+} from "../../apps/dashboard/src/server/routes/tenants.js";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
-import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
+import { runWithTenant, tenantMembers, upsertTenantMember } from "@guardian/database";
+import { TEST_TENANT_ID, createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
 
 const OWNER = "100000000000000001";
 const ADMIN = "200000000000000002";
@@ -422,17 +431,24 @@ describe("authentication", () => {
     expect(jar.csrf).toHaveLength(43);
   });
 
-  it("refuses an account that is not a member of the guild", async () => {
+  it("lets any Discord account sign in but grants no dashboard access", async () => {
+    // The public flow needs a session before Guardian is installed anywhere,
+    // so login succeeds; tenant-scoped routes still require a role.
     oauthUser = { userId: ADMIN, member: false };
     const start = await handleLogin(req("/api/auth/login"), deps);
     const state = new URL(start.headers.get("location") ?? "").searchParams.get("state") ?? "";
     const callback = await handleCallback(req(`/api/auth/callback?code=c&state=${state}`), deps);
-    expect(callback.headers.get("location")).toBe("/login?error=forbidden");
+    expect(callback.headers.get("location")).toBe("/");
+    const sessionCookie = callback.headers
+      .getSetCookie()
+      .find((raw) => raw.startsWith(`${SESSION_COOKIE_NAME}=`));
+    expect(sessionCookie).toBeDefined();
   });
 
   it("refuses a member without a staff role", async () => {
-    const jar = await login(MEMBER).catch(() => null);
-    expect(jar).toBeNull();
+    const jar = await login(MEMBER);
+    const response = await handleListCases(get(jar, "/api/moderation/cases"), deps);
+    expect(response.status).toBe(403);
   });
 
   it("refuses a callback whose state was never issued", async () => {
@@ -1286,7 +1302,15 @@ describe("minecraft routes", () => {
  * grants the bot its permissions, a public channel and a staff-only channel.
  */
 function seedChannelGuild(): void {
-  const permissions = ["ViewChannel", "SendMessages", "EmbedLinks", "ReadMessageHistory", "AttachFiles", "ManageChannels", "ManageRoles"];
+  const permissions = [
+    "ViewChannel",
+    "SendMessages",
+    "EmbedLinks",
+    "ReadMessageHistory",
+    "AttachFiles",
+    "ManageChannels",
+    "ManageRoles",
+  ];
   discord.roles.set(GUILD, {
     id: GUILD,
     name: "@everyone",
@@ -1308,7 +1332,14 @@ function seedChannelGuild(): void {
     permissions: ["ViewChannel"],
   });
   discord.addMember({
-    user: { id: BOT_ID, username: "Guardian", globalName: null, discriminator: null, avatarUrl: null, bot: true },
+    user: {
+      id: BOT_ID,
+      username: "Guardian",
+      globalName: null,
+      discriminator: null,
+      avatarUrl: null,
+      bot: true,
+    },
     nick: null,
     roleIds: [],
     joinedAt: null,
@@ -1321,7 +1352,12 @@ function seedChannelGuild(): void {
     staff.overwrites = [
       { id: GUILD, type: "role", allow: [], deny: ["ViewChannel"] },
       { id: STAFF_ROLE, type: "role", allow: ["ViewChannel", "ReadMessageHistory"], deny: [] },
-      { id: BOT_ID, type: "member", allow: ["ViewChannel", "SendMessages", "EmbedLinks", "ReadMessageHistory"], deny: [] },
+      {
+        id: BOT_ID,
+        type: "member",
+        allow: ["ViewChannel", "SendMessages", "EmbedLinks", "ReadMessageHistory"],
+        deny: [],
+      },
     ];
   }
 }
@@ -1353,15 +1389,24 @@ describe("notification routes", () => {
     const admin = await login(ADMIN);
     const save = (category: string, body: unknown, jar = admin): Promise<Response> =>
       handleSaveRoute(
-        req(`/api/notifications/routes/${category}`, { method: "PUT", cookie: jar.cookie, csrf: jar.csrf, body }),
+        req(`/api/notifications/routes/${category}`, {
+          method: "PUT",
+          cookie: jar.cookie,
+          csrf: jar.csrf,
+          body,
+        }),
         deps,
         category,
       );
 
     // Staff-only content may not be routed to a channel every member reads.
-    expect((await save("security.raid_alert", { channelId: PUBLIC_CHANNEL, enabled: true })).status).toBe(400);
+    expect((await save("security.raid_alert", { channelId: PUBLIC_CHANNEL, enabled: true })).status).toBe(
+      400,
+    );
     // A channel of another server, or one that does not exist, is refused.
-    expect((await save("community.level_up", { channelId: "123456789012345678", enabled: true })).status).toBe(400);
+    expect(
+      (await save("community.level_up", { channelId: "123456789012345678", enabled: true })).status,
+    ).toBe(400);
     expect((await save("community.nope", { channelId: PUBLIC_CHANNEL, enabled: true })).status).toBe(400);
     // Without the CSRF token nothing is saved.
     expect(
@@ -1400,7 +1445,10 @@ describe("notification routes", () => {
     // A switched-off route records the choice and sends nothing on its own.
     expect((await save("community.poll", { channelId: PUBLIC_CHANNEL, enabled: false })).status).toBe(200);
 
-    const history = await handleListHistory(get(admin, "/api/notifications/history?category=community.level_up"), deps);
+    const history = await handleListHistory(
+      get(admin, "/api/notifications/history?category=community.level_up"),
+      deps,
+    );
     expect(history.status).toBe(200);
     const historyBody = await bodyOf(history);
     const items = historyBody.items as { id: string; status: string; payload?: unknown }[];
@@ -1412,11 +1460,21 @@ describe("notification routes", () => {
 
     // A delivered notification does not need a retry.
     expect(
-      (await handleRetryDelivery(post(admin, `/api/notifications/history/${items[0]!.id}/retry`), deps, items[0]!.id)).status,
+      (
+        await handleRetryDelivery(
+          post(admin, `/api/notifications/history/${items[0]!.id}/retry`),
+          deps,
+          items[0]!.id,
+        )
+      ).status,
     ).toBe(409);
 
     const reset = await handleResetRoute(
-      req("/api/notifications/routes/community.level_up", { method: "DELETE", cookie: admin.cookie, csrf: admin.csrf }),
+      req("/api/notifications/routes/community.level_up", {
+        method: "DELETE",
+        cookie: admin.cookie,
+        csrf: admin.csrf,
+      }),
       deps,
       "community.level_up",
     );
@@ -1427,9 +1485,15 @@ describe("notification routes", () => {
 
   it("rejects unknown filters in the history", async () => {
     const admin = await login(ADMIN);
-    expect((await handleListHistory(get(admin, "/api/notifications/history?status=weird"), deps)).status).toBe(400);
-    expect((await handleListHistory(get(admin, "/api/notifications/history?category=nope"), deps)).status).toBe(400);
-    expect((await handleListHistory(get(admin, "/api/notifications/history?from=not-a-date"), deps)).status).toBe(400);
+    expect(
+      (await handleListHistory(get(admin, "/api/notifications/history?status=weird"), deps)).status,
+    ).toBe(400);
+    expect(
+      (await handleListHistory(get(admin, "/api/notifications/history?category=nope"), deps)).status,
+    ).toBe(400);
+    expect(
+      (await handleListHistory(get(admin, "/api/notifications/history?from=not-a-date"), deps)).status,
+    ).toBe(400);
   });
 });
 
@@ -1466,13 +1530,24 @@ describe("setup routes", () => {
     expect(discord.callsTo("createChannel").length).toBe(before);
 
     // Applying needs the explicit confirmation first.
-    expect((await handleApplySetup(post(owner, `/api/setup/operations/${operationId}/apply`), deps, operationId)).status).toBe(409);
+    expect(
+      (await handleApplySetup(post(owner, `/api/setup/operations/${operationId}/apply`), deps, operationId))
+        .status,
+    ).toBe(409);
 
-    const confirmed = await handleConfirmSetup(post(owner, `/api/setup/operations/${operationId}/confirm`), deps, operationId);
+    const confirmed = await handleConfirmSetup(
+      post(owner, `/api/setup/operations/${operationId}/confirm`),
+      deps,
+      operationId,
+    );
     expect(((await bodyOf(confirmed)).operation as { status: string }).status).toBe("confirmed");
     expect(discord.callsTo("createChannel").length).toBe(before);
 
-    const applied = await handleApplySetup(post(owner, `/api/setup/operations/${operationId}/apply`), deps, operationId);
+    const applied = await handleApplySetup(
+      post(owner, `/api/setup/operations/${operationId}/apply`),
+      deps,
+      operationId,
+    );
     expect(applied.status).toBe(200);
     const result = await bodyOf(applied);
     expect((result.summary as { created: number; failed: number }).created).toBe(3);
@@ -1481,17 +1556,30 @@ describe("setup routes", () => {
 
     // The security categories now point at the new staff channels.
     const routes = await bodyOf(await handleListRoutes(get(owner, "/api/notifications/routes"), deps));
-    const byCategory = new Map((routes.routes as { category: string; channelId: string | null; enabled: boolean }[]).map((route) => [route.category, route]));
+    const byCategory = new Map(
+      (routes.routes as { category: string; channelId: string | null; enabled: boolean }[]).map((route) => [
+        route.category,
+        route,
+      ]),
+    );
     expect(byCategory.get("security.raid_alert")?.channelId).not.toBeNull();
     expect(byCategory.get("security.raid_alert")?.enabled).toBe(true);
     expect(byCategory.get("security.captcha")?.channelId).toBeNull();
 
     // The created channels are staff-only.
     const created = discord.channels.get(byCategory.get("security.raid_alert")!.channelId!);
-    expect(created?.overwrites.some((overwrite) => overwrite.id === GUILD && overwrite.deny.includes("ViewChannel"))).toBe(true);
+    expect(
+      created?.overwrites.some(
+        (overwrite) => overwrite.id === GUILD && overwrite.deny.includes("ViewChannel"),
+      ),
+    ).toBe(true);
     expect(await countAudit("channel_setup.applied")).toBe(1);
 
-    const fetched = await handleGetSetupOperation(get(owner, `/api/setup/operations/${operationId}`), deps, operationId);
+    const fetched = await handleGetSetupOperation(
+      get(owner, `/api/setup/operations/${operationId}`),
+      deps,
+      operationId,
+    );
     expect(((await bodyOf(fetched)).operation as { status: string }).status).toBe("completed");
   });
 
@@ -1525,7 +1613,7 @@ describe("setup routes", () => {
 
     const created = await handleCreateChannel(post(owner, "/api/setup/channels", body), deps);
     expect(created.status).toBe(201);
-    const channelId = ((await bodyOf(created)).channelId as string);
+    const channelId = (await bodyOf(created)).channelId as string;
     expect(discord.channels.get(channelId)?.name).toBe("server-status");
     // A public channel cannot receive a staff-only category.
     expect(
@@ -1540,14 +1628,24 @@ describe("setup routes", () => {
     expect(
       (
         await handleCreateChannel(
-          post(owner, "/api/setup/channels", { ...body, name: "staff-room", visibility: "staff_only", staffRoleIds: [] }),
+          post(owner, "/api/setup/channels", {
+            ...body,
+            name: "staff-room",
+            visibility: "staff_only",
+            staffRoleIds: [],
+          }),
           deps,
         )
       ).status,
     ).toBe(400);
 
     const renamed = await handleRenameChannel(
-      req(`/api/setup/channels/${channelId}`, { method: "PATCH", cookie: owner.cookie, csrf: owner.csrf, body: { name: "Status" } }),
+      req(`/api/setup/channels/${channelId}`, {
+        method: "PATCH",
+        cookie: owner.cookie,
+        csrf: owner.csrf,
+        body: { name: "Status" },
+      }),
       deps,
       channelId,
     );
@@ -1574,7 +1672,12 @@ describe("setup routes", () => {
     expect(
       (
         await handleRenameChannel(
-          req("/api/setup/channels/123456789012345678", { method: "PATCH", cookie: owner.cookie, csrf: owner.csrf, body: { name: "x" } }),
+          req("/api/setup/channels/123456789012345678", {
+            method: "PATCH",
+            cookie: owner.cookie,
+            csrf: owner.csrf,
+            body: { name: "x" },
+          }),
           deps,
           "123456789012345678",
         )
@@ -1930,5 +2033,181 @@ describe("analytics routes", () => {
   it("refuses a moderator without the analytics permission", async () => {
     const mod = await login(MOD);
     expect((await handleAnalytics(get(mod, "/api/analytics/overview"), deps, "overview")).status).toBe(403);
+  });
+});
+
+describe("plan entitlements", () => {
+  it("refuses a feature the tenant's plan switches off", async () => {
+    const jar = await login(OWNER);
+    const allowed = await handleListTickets(get(jar, "/api/community/tickets"), deps);
+    expect(allowed.status).toBe(200);
+
+    await db.insert(tenantFeatureEntitlements).values({
+      tenantId: TEST_TENANT_ID,
+      feature: "tickets.support",
+      enabled: false,
+      grantedBy: "test",
+    });
+
+    const denied = await handleListTickets(get(jar, "/api/community/tickets"), deps);
+    expect(denied.status).toBe(402);
+    const body = await bodyOf(denied);
+    expect((body.error as { code: string }).code).toBe("FORBIDDEN");
+    expect((body.error as { details?: unknown }).details).toEqual({ feature: "tickets.support" });
+  });
+
+  it("enforces the Minecraft server slot limit before a server is created", async () => {
+    const jar = await login(OWNER);
+    await db.insert(tenantFeatureEntitlements).values({
+      tenantId: TEST_TENANT_ID,
+      feature: "minecraft.servers",
+      enabled: true,
+      limitValue: 0,
+      grantedBy: "test",
+    });
+
+    const response = await handleCreateServer(
+      post(jar, "/api/minecraft/servers", {
+        name: "Survival",
+        edition: "java",
+        address: "127.0.0.1",
+        port: 25565,
+      }),
+      deps,
+    );
+    expect(response.status).toBe(402);
+    const body = await bodyOf(response);
+    expect((body.error as { details?: { feature?: string; limit?: number } }).details).toMatchObject({
+      feature: "minecraft.servers",
+      limit: 0,
+    });
+  });
+});
+
+describe("platform console (read-only)", () => {
+  it("monitors every tenant but is closed to anyone else", async () => {
+    const owner = await login(OWNER);
+    const list = await handlePlatformTenants(get(owner, "/api/platform/tenants"), deps);
+    expect(list.status).toBe(200);
+    expect(((await bodyOf(list)) as { items: unknown[] }).items.length).toBeGreaterThan(0);
+
+    const detail = await handlePlatformTenant(
+      get(owner, `/api/platform/tenants/${TEST_TENANT_ID}`),
+      deps,
+      TEST_TENANT_ID,
+    );
+    expect(detail.status).toBe(200);
+    const body = await bodyOf(detail);
+    expect(body.tenant).toMatchObject({ id: TEST_TENANT_ID });
+    // Monitoring data, not a way in: no tenant dashboard session is created.
+    expect(body.audit).toBeDefined();
+
+    const admin = await login(ADMIN);
+    expect((await handlePlatformTenants(get(admin, "/api/platform/tenants"), deps)).status).toBe(403);
+    expect((await handlePlatformPlans(get(admin, "/api/platform/plans"), deps)).status).toBe(403);
+  });
+
+  it("exposes the seeded plan matrix without an editing endpoint", async () => {
+    const owner = await login(OWNER);
+    const catalog = await handlePlatformPlans(get(owner, "/api/platform/plans"), deps);
+    expect(catalog.status).toBe(200);
+    const body = (await bodyOf(catalog)) as {
+      plans: { code: string; entitlements: { feature: string; enabled: boolean }[] }[];
+    };
+    expect(body.plans.some((plan) => plan.code === "free")).toBe(true);
+    expect(body.plans[0]?.entitlements.length ?? 0).toBeGreaterThan(0);
+
+    const base = join(process.cwd(), "apps/dashboard/src/app/api/platform");
+    expect(existsSync(join(base, "plans/[code]/route.ts"))).toBe(false);
+    expect(existsSync(join(base, "tenants/[id]/entitlements/route.ts"))).toBe(false);
+    const tenantRoute = readFileSync(join(base, "tenants/[id]/route.ts"), "utf8");
+    expect(tenantRoute).not.toMatch(/export async function (PATCH|DELETE)/);
+  });
+});
+
+describe("cross-tenant boundary", () => {
+  const OTHER_GUILD = "900000000000000002";
+
+  /** Handlers are called directly here, so set the scope `withServices` sets. */
+  function inTenant<T>(tenantId: string, guildId: string, fn: () => Promise<T>): Promise<T> {
+    return runWithTenant({ tenantId, guildId }, fn);
+  }
+
+  async function addOtherTenant(): Promise<{ id: string }> {
+    const other = await ensureTenant(db, {
+      guildId: OTHER_GUILD,
+      name: "Someone else's server",
+      guildOwnerDiscordId: MEMBER,
+    });
+    return { id: other.tenant.id };
+  }
+
+  it("gives the platform owner no tenant powers without a membership", async () => {
+    const owner = await login(OWNER);
+    expect(
+      (
+        await inTenant(TEST_TENANT_ID, GUILD, () =>
+          handleListCases(get(owner, "/api/moderation/cases"), deps),
+        )
+      ).status,
+    ).toBe(200);
+
+    // A second server exists, so the legacy single-server fallback is off.
+    const other = await addOtherTenant();
+    await db.delete(tenantMembers).where(eq(tenantMembers.tenantId, TEST_TENANT_ID));
+    const again = await login(OWNER);
+
+    // No membership anywhere: the tenant dashboard is closed to the operator.
+    const noTenant = await handleListCases(get(again, "/api/moderation/cases"), deps);
+    expect(noTenant.status).toBe(409);
+    const foreign = await inTenant(other.id, OTHER_GUILD, () =>
+      handleListCases(req("/api/moderation/cases", { cookie: again.cookie }), deps),
+    );
+    expect(foreign.status).toBe(409);
+    // The platform console remains available.
+    expect((await handlePlatformTenants(get(again, "/api/platform/tenants"), deps)).status).toBe(200);
+  });
+
+  it("cannot be handed another tenant by the tenant cookie", async () => {
+    const other = await addOtherTenant();
+    const owner = await login(OWNER);
+    const cookie = `${owner.cookie}; mg_tenant=${other.id}`;
+
+    const response = await inTenant(TEST_TENANT_ID, GUILD, () =>
+      handleListCases(req("/api/moderation/cases", { cookie }), deps),
+    );
+    // The cookie is only a preference: the request stays in the tenant the
+    // session is allowed to use.
+    expect(response.status).toBe(200);
+  });
+
+  it("lets the platform owner act only with the role a membership gives", async () => {
+    const other = await addOtherTenant();
+    await runWithTenant({ tenantId: other.id, guildId: OTHER_GUILD }, () =>
+      upsertTenantMember(db, {
+        tenantId: other.id,
+        discordId: OWNER,
+        role: "TENANT_VIEWER",
+        grantedBy: MEMBER,
+      }),
+    );
+
+    const owner = await login(OWNER);
+    const cookie = `${owner.cookie}; mg_tenant=${other.id}`;
+    // A viewer may read, not moderate.
+    const list = await inTenant(other.id, OTHER_GUILD, () =>
+      handleListCases(req("/api/moderation/cases", { cookie }), deps),
+    );
+    expect(list.status).toBe(200);
+    const ban = await handleModerationAction(
+      req("/api/moderation/actions", {
+        method: "POST",
+        cookie,
+        csrf: owner.csrf,
+        body: { action: "ban", targetId: "700000000000000007", reason: "nope" },
+      }),
+      deps,
+    );
+    expect(ban.status).toBe(403);
   });
 });

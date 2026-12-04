@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { tenantRef } from "./tenant.js";
 import {
   bigserial,
   boolean,
@@ -108,6 +109,7 @@ export const moderationCases = pgTable(
   "moderation_cases",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     caseNumber: bigserial("case_number", { mode: "number" }).notNull().unique(),
     guildId: text("guild_id").notNull(),
     targetDiscordId: text("target_discord_id").notNull(),
@@ -130,6 +132,7 @@ export const moderationCases = pgTable(
     index("moderation_cases_moderator_idx").on(table.moderatorDiscordId, table.createdAt),
     index("moderation_cases_action_idx").on(table.action, table.createdAt),
     index("moderation_cases_created_idx").on(table.createdAt),
+    index("moderation_cases_tenant_idx").on(table.tenantId, table.createdAt),
   ],
 );
 
@@ -137,6 +140,7 @@ export const warnings = pgTable(
   "warnings",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     caseId: uuid("case_id")
       .notNull()
       .references(() => moderationCases.id, { onDelete: "cascade" }),
@@ -162,6 +166,7 @@ export const punishments = pgTable(
   "punishments",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     caseId: uuid("case_id")
       .notNull()
       .references(() => moderationCases.id, { onDelete: "cascade" }),
@@ -184,6 +189,7 @@ export const automodRules = pgTable(
   "automod_rules",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     name: text("name").notNull(),
     type: automodRuleTypeEnum("type").notNull(),
@@ -195,8 +201,8 @@ export const automodRules = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    uniqueIndex("automod_rules_name_uniq").on(table.guildId, table.name),
-    index("automod_rules_enabled_idx").on(table.guildId, table.enabled),
+    uniqueIndex("automod_rules_name_uniq").on(table.tenantId, table.name),
+    index("automod_rules_enabled_idx").on(table.tenantId, table.enabled),
   ],
 );
 
@@ -204,6 +210,7 @@ export const appeals = pgTable(
   "appeals",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     caseId: uuid("case_id")
       .notNull()
       .references(() => moderationCases.id, { onDelete: "cascade" }),
@@ -230,6 +237,7 @@ export const moderationEvidence = pgTable(
   "moderation_evidence",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     caseId: uuid("case_id")
       .notNull()
       .references(() => moderationCases.id, { onDelete: "cascade" }),

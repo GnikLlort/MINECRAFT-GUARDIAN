@@ -18,7 +18,7 @@ import {
   verifyBackupFile,
 } from "@guardian/backup";
 import type { TestDatabase } from "../helpers/postgres.js";
-import { createTestDatabase } from "../helpers/postgres.js";
+import { createTestDatabase, TEST_TENANT_GUILD_ID, TEST_TENANT_ID } from "../helpers/postgres.js";
 
 const KEY = randomBytes(32);
 const OTHER_KEY = randomBytes(32);
@@ -62,7 +62,12 @@ async function seed(pool: Pool): Promise<void> {
     `INSERT INTO app_settings (key, value, version, updated_by, created_at, updated_at)
      VALUES ('test.json', $1::jsonb, 3, 'console', '2026-01-02T03:04:05.678Z', '2026-02-03T04:05:06.789Z'),
             ('test.empty', '{}'::jsonb, 1, NULL, '2026-01-02T03:04:05Z', '2026-01-02T03:04:05Z')`,
-    [JSON.stringify({ nested: { list: [1, 2, 3], null: null, unicode: "héllo 🎮", quote: 'a "b" \\ c\nnewline' }, flag: true })],
+    [
+      JSON.stringify({
+        nested: { list: [1, 2, 3], null: null, unicode: "héllo 🎮", quote: 'a "b" \\ c\nnewline' },
+        flag: true,
+      }),
+    ],
   );
   await pool.query(
     `INSERT INTO audit_logs (id, actor_id, actor_type, action, target_type, target_id, result, metadata, ip_address, user_agent, created_at)
@@ -78,7 +83,16 @@ async function seed(pool: Pool): Promise<void> {
     `INSERT INTO moderation_cases (id, case_number, guild_id, target_discord_id, moderator_discord_id, action, reason, duration_seconds, expires_at, source, evidence, related_warning_ids, appeal_status, metadata, created_at)
      VALUES ('44444444-4444-4444-8444-444444444444', 1, $1, $2, $3, 'warn', 'first', NULL, NULL, 'manual', $4::jsonb, '[]'::jsonb, 'none', '{"k":"v"}'::jsonb, '2026-01-05T00:00:00Z'),
             ('55555555-5555-4555-8555-555555555555', 2, $1, $2, $3, 'timeout', 'second', 3600, '2026-01-05T01:00:00Z', 'automod', '{}'::jsonb, '[]'::jsonb, 'pending', '{}'::jsonb, '2026-01-05T00:00:01Z')`,
-    [GUILD, MEMBER, OWNER, JSON.stringify({ channelId: "1", messageExcerpt: 'quote " and \\ backslash', attachments: [{ name: "a.png", url: "https://x/y" }] })],
+    [
+      GUILD,
+      MEMBER,
+      OWNER,
+      JSON.stringify({
+        channelId: "1",
+        messageExcerpt: 'quote " and \\ backslash',
+        attachments: [{ name: "a.png", url: "https://x/y" }],
+      }),
+    ],
   );
   await pool.query(
     `INSERT INTO warnings (id, case_id, target_discord_id, moderator_discord_id, reason, severity, points, active, expires_at, created_at)
@@ -123,7 +137,9 @@ async function seed(pool: Pool): Promise<void> {
 }
 
 async function rows(pool: Pool, table: string): Promise<string[]> {
-  const result = await pool.query<{ row: string }>(`SELECT row_to_json(t)::text AS row FROM public.${table} t`);
+  const result = await pool.query<{ row: string }>(
+    `SELECT row_to_json(t)::text AS row FROM public.${table} t`,
+  );
   return result.rows.map((row) => row.row).sort();
 }
 
@@ -170,7 +186,7 @@ describe("createBackup", () => {
     expect(result.file).toBe(join(directory, result.fileName));
     expect(result.sizeBytes).toBeGreaterThan(0);
     expect(result.manifest.createdAt).toBe("2026-12-03T21:45:00.000Z");
-    expect(result.manifest.tables).toHaveLength(58);
+    expect(result.manifest.tables).toHaveLength(67);
     expect(result.totalRows).toBeGreaterThanOrEqual(SEEDED_TABLES.length);
 
     const report = await verifyBackupFile(result.file, KEY);
@@ -203,12 +219,12 @@ describe("createBackup", () => {
   });
 
   it("rejects invalid file names", async () => {
-    await expect(createBackup(testDb.handle.pool, { key: KEY, directory, fileName: "../escape.mgbak" })).rejects.toThrow(
-      "Invalid backup file name",
-    );
-    await expect(createBackup(testDb.handle.pool, { key: KEY, directory, fileName: "dump.sql" })).rejects.toThrow(
-      "Invalid backup file name",
-    );
+    await expect(
+      createBackup(testDb.handle.pool, { key: KEY, directory, fileName: "../escape.mgbak" }),
+    ).rejects.toThrow("Invalid backup file name");
+    await expect(
+      createBackup(testDb.handle.pool, { key: KEY, directory, fileName: "dump.sql" }),
+    ).rejects.toThrow("Invalid backup file name");
     expect(backupFileName(new Date("2026-01-02T03:04:05.678Z"))).toBe("guardian-20260102T030405Z.mgbak");
   });
 });
@@ -259,8 +275,14 @@ describe("restoreBackup", () => {
                                                               ('400000000000000004', 'ghost2')`,
       );
       await target.pool.query(
-        `INSERT INTO tickets (number, guild_id, type, owner_discord_id, subject) VALUES (1, $1, 'general', '300000000000000003', 'old')`,
-        [GUILD],
+        `INSERT INTO tenants (id, guild_id, name, status, bot_installed)
+         VALUES ($1, $2, 'Ghost Guild', 'active', true) ON CONFLICT DO NOTHING`,
+        [TEST_TENANT_ID, TEST_TENANT_GUILD_ID],
+      );
+      await target.pool.query(
+        `INSERT INTO tickets (number, tenant_id, guild_id, type, owner_discord_id, subject)
+         VALUES (1, $1, $2, 'general', '300000000000000003', 'old')`,
+        [TEST_TENANT_ID, GUILD],
       );
 
       const report = await restoreBackup(target.pool, { file: backup.file, key: KEY, confirm: true });
@@ -270,7 +292,9 @@ describe("restoreBackup", () => {
       for (const table of SEEDED_TABLES) {
         expect(await rows(target.pool, table)).toEqual(await rows(testDb.handle.pool, table));
       }
-      const users = await target.pool.query<{ username: string | null }>("SELECT username FROM users ORDER BY username");
+      const users = await target.pool.query<{ username: string | null }>(
+        "SELECT username FROM users ORDER BY username",
+      );
       expect(users.rows.map((row) => row.username)).toEqual(["member", "owner"]);
 
       // The audit log keeps the source entries plus one record of the restore.
@@ -284,14 +308,14 @@ describe("restoreBackup", () => {
 
       // Sequences continue after the restored rows.
       const next = await target.pool.query<{ number: string }>(
-        `INSERT INTO tickets (guild_id, type, owner_discord_id, subject) VALUES ($1, 'general', $2, 'new') RETURNING number`,
-        [GUILD, MEMBER],
+        `INSERT INTO tickets (tenant_id, guild_id, type, owner_discord_id, subject) VALUES ($1, $2, 'general', $3, 'new') RETURNING number`,
+        [TEST_TENANT_ID, GUILD, MEMBER],
       );
       expect(Number(next.rows[0]?.number)).toBe(3);
       const nextCase = await target.pool.query<{ case_number: string }>(
-        `INSERT INTO moderation_cases (guild_id, target_discord_id, moderator_discord_id, action, reason)
-         VALUES ($1, $2, $3, 'note', 'after restore') RETURNING case_number`,
-        [GUILD, MEMBER, OWNER],
+        `INSERT INTO moderation_cases (tenant_id, guild_id, target_discord_id, moderator_discord_id, action, reason)
+         VALUES ($1, $2, $3, $4, 'note', 'after restore') RETURNING case_number`,
+        [TEST_TENANT_ID, GUILD, MEMBER, OWNER],
       );
       expect(Number(nextCase.rows[0]?.case_number)).toBe(3);
     } finally {
@@ -303,10 +327,12 @@ describe("restoreBackup", () => {
     const backup = await makeBackup();
     const target = await createExtraDatabase();
     try {
-      await target.pool.query(`INSERT INTO users (discord_id, username) VALUES ('300000000000000003', 'ghost')`);
-      await expect(restoreBackup(target.pool, { file: backup.file, key: KEY, confirm: false })).rejects.toThrow(
-        "pass confirm to proceed",
+      await target.pool.query(
+        `INSERT INTO users (discord_id, username) VALUES ('300000000000000003', 'ghost')`,
       );
+      await expect(
+        restoreBackup(target.pool, { file: backup.file, key: KEY, confirm: false }),
+      ).rejects.toThrow("pass confirm to proceed");
       expect((await rows(target.pool, "users")).length).toBe(1);
     } finally {
       await target.drop();
@@ -321,9 +347,9 @@ describe("restoreBackup", () => {
       const plan = await planRestore(target.pool, backup.file, KEY);
       expect(plan.problems).toEqual(['column "users.nickname" is missing from the backup']);
       expect(plan.totalRows).toBe(backup.totalRows);
-      await expect(restoreBackup(target.pool, { file: backup.file, key: KEY, confirm: true })).rejects.toThrow(
-        "does not match the current database schema",
-      );
+      await expect(
+        restoreBackup(target.pool, { file: backup.file, key: KEY, confirm: true }),
+      ).rejects.toThrow("does not match the current database schema");
       expect((await rows(target.pool, "users")).length).toBe(0);
     } finally {
       await target.drop();
@@ -335,9 +361,9 @@ describe("restoreBackup", () => {
     const target = await createExtraDatabase();
     try {
       await truncate(backup.file, backup.sizeBytes - 10);
-      await expect(restoreBackup(target.pool, { file: backup.file, key: KEY, confirm: true })).rejects.toThrow(
-        "did not pass verification",
-      );
+      await expect(
+        restoreBackup(target.pool, { file: backup.file, key: KEY, confirm: true }),
+      ).rejects.toThrow("did not pass verification");
     } finally {
       await target.drop();
     }
@@ -359,10 +385,16 @@ describe("pruneBackups", () => {
     await utimes(fresh, new Date("2026-12-02T00:00:00Z"), new Date("2026-12-02T00:00:00Z"));
 
     const result = await pruneBackups(directory, { retentionDays: 30, now });
-    expect(result.deleted.sort()).toEqual(["guardian-20261101T000000Z.mgbak", "guardian-20261101T000000Z.mgbak.partial"]);
+    expect(result.deleted.sort()).toEqual([
+      "guardian-20261101T000000Z.mgbak",
+      "guardian-20261101T000000Z.mgbak.partial",
+    ]);
     expect(result.kept).toEqual(["guardian-20261202T000000Z.mgbak"]);
     expect(await listBackupFiles(directory)).toHaveLength(1);
-    expect(await pruneBackups(join(directory, "missing"), { retentionDays: 30, now })).toEqual({ deleted: [], kept: [] });
+    expect(await pruneBackups(join(directory, "missing"), { retentionDays: 30, now })).toEqual({
+      deleted: [],
+      kept: [],
+    });
   });
 });
 

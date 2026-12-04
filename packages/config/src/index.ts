@@ -56,7 +56,11 @@ const baseSchema = z.object({
   /** Optional; must match the host of APP_URL when provided. */
   APP_HOSTNAME: z.string().min(1).optional(),
   DATABASE_URL: postgresUrl,
-  DISCORD_GUILD_ID: snowflake("DISCORD_GUILD_ID"),
+  /**
+   * Optional. A single-guild installation keeps it for compatibility; a
+   * multi-tenant deployment serves every guild the bot is installed in.
+   */
+  DISCORD_GUILD_ID: snowflake("DISCORD_GUILD_ID").optional().or(z.literal("")),
   OWNER_DISCORD_ID: snowflake("OWNER_DISCORD_ID"),
 });
 
@@ -220,7 +224,7 @@ function toBase(raw: z.infer<typeof baseSchema>): BaseConfig {
     appUrl: appUrlValue,
     appHostname: raw.APP_HOSTNAME ?? urlHost,
     databaseUrl: raw.DATABASE_URL,
-    discordGuildId: raw.DISCORD_GUILD_ID,
+    discordGuildId: raw.DISCORD_GUILD_ID ?? "",
     ownerDiscordId: raw.OWNER_DISCORD_ID,
   };
 }
@@ -325,6 +329,10 @@ export function requireOwnerDiscordId(env: EnvSource = process.env): string {
 
 export const SESSION_COOKIE_NAME = "mg_session";
 export const CSRF_COOKIE_NAME = "mg_csrf";
+/** Remembers the last Discord server selected in the dashboard (tenant UUID). */
+export const TENANT_COOKIE_NAME = "mg_tenant";
+/** Set by the install flow so its callback can be tied to the initiating browser. */
+export const INSTALL_COOKIE_NAME = "mg_install";
 export const CSRF_HEADER_NAME = "x-csrf-token";
 export const VERIFY_COOKIE_NAME = "mg_verify";
 export const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
@@ -332,7 +340,74 @@ export const DISCORD_API_BASE = "https://discord.com/api/v10";
 export const DISCORD_OAUTH_AUTHORIZE_URL = "https://discord.com/oauth2/authorize";
 export const DISCORD_OAUTH_TOKEN_URL = "https://discord.com/api/oauth2/token";
 export const DISCORD_OAUTH_REVOKE_URL = "https://discord.com/api/oauth2/token/revoke";
-export const DISCORD_OAUTH_SCOPES = ["identify", "guilds.members.read"] as const;
+/**
+ * `guilds` is required to list the servers a user can administer; it is read
+ * once during login and never persisted.
+ */
+export const DISCORD_OAUTH_SCOPES = ["identify", "guilds", "guilds.members.read"] as const;
+
+export const DISCORD_BOT_INSTALL_SCOPES = "bot applications.commands" as const;
+
+/** Numeric Discord permission flags used by the install flow. */
+export const DISCORD_PERMISSION_BITS = {
+  VIEW_CHANNEL: 1n << 10n,
+  SEND_MESSAGES: 1n << 11n,
+  ADD_REACTIONS: 1n << 6n,
+  ATTACH_FILES: 1n << 15n,
+  EMBED_LINKS: 1n << 14n,
+  MANAGE_MESSAGES: 1n << 13n,
+  MANAGE_CHANNELS: 1n << 4n,
+  MANAGE_ROLES: 1n << 28n,
+  KICK_MEMBERS: 1n << 1n,
+  BAN_MEMBERS: 1n << 2n,
+  MODERATE_MEMBERS: 1n << 40n,
+  READ_MESSAGE_HISTORY: 1n << 16n,
+  VIEW_AUDIT_LOG: 1n << 7n,
+} as const;
+
+/**
+ * The permissions Guardian asks for on install. Administrator is deliberately
+ * not included; missing permissions are reported instead of silently escalated.
+ */
+export const DISCORD_BOT_REQUIRED_PERMISSIONS = [
+  "VIEW_CHANNEL",
+  "SEND_MESSAGES",
+  "ADD_REACTIONS",
+  "ATTACH_FILES",
+  "EMBED_LINKS",
+  "MANAGE_MESSAGES",
+  "MANAGE_CHANNELS",
+  "MANAGE_ROLES",
+  "KICK_MEMBERS",
+  "BAN_MEMBERS",
+  "MODERATE_MEMBERS",
+  "READ_MESSAGE_HISTORY",
+  "VIEW_AUDIT_LOG",
+] as const satisfies readonly (keyof typeof DISCORD_PERMISSION_BITS)[];
+
+export function discordBotPermissionsBitfield(): bigint {
+  return DISCORD_BOT_REQUIRED_PERMISSIONS.reduce(
+    (mask, name) => mask | DISCORD_PERMISSION_BITS[name],
+    0n,
+  );
+}
+
+/** URL of Discord's bot authorisation screen (the "Add to Discord" flow). */
+export function buildBotInstallUrl(input: {
+  clientId: string;
+  guildId?: string | null;
+  state?: string | null;
+  disableGuildSelect?: boolean;
+}): string {
+  const url = new URL("https://discord.com/oauth2/authorize");
+  url.searchParams.set("client_id", input.clientId);
+  url.searchParams.set("scope", DISCORD_BOT_INSTALL_SCOPES);
+  url.searchParams.set("permissions", discordBotPermissionsBitfield().toString());
+  if (input.guildId) url.searchParams.set("guild_id", input.guildId);
+  if (input.disableGuildSelect) url.searchParams.set("disable_guild_select", "true");
+  if (input.state) url.searchParams.set("state", input.state);
+  return url.toString();
+}
 /** The Turnstile widget action expected for member verification. */
 export const TURNSTILE_VERIFICATION_ACTION = "discord_verification";
 export const TURNSTILE_SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";

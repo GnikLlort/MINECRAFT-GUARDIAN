@@ -1,6 +1,7 @@
 import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lte, sql, type SQL } from "drizzle-orm";
 import type { Database, DbExecutor, DbTransaction } from "../client.js";
 import { ECONOMY_MAX_BALANCE } from "../schema/community.js";
+import { requireTenantId } from "../tenant-scope.js";
 import {
   achievements,
   economyAccounts,
@@ -68,9 +69,11 @@ export async function createTicket(
     staffDiscordIds?: string[];
   },
 ): Promise<TicketRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(tickets)
     .values({
+      tenantId,
       guildId: input.guildId,
       type: input.type,
       ownerDiscordId: input.ownerDiscordId,
@@ -85,19 +88,36 @@ export async function createTicket(
 }
 
 export async function getTicketById(db: Database, id: string): Promise<TicketRow | null> {
-  return (await db.query.tickets.findFirst({ where: eq(tickets.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.tickets.findFirst({
+      where: and(eq(tickets.id, id), eq(tickets.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function getTicketByChannel(db: Database, channelId: string): Promise<TicketRow | null> {
-  return (await db.query.tickets.findFirst({ where: eq(tickets.channelId, channelId) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.tickets.findFirst({
+      where: and(eq(tickets.channelId, channelId), eq(tickets.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 /** Open or claimed tickets owned by a member, newest first. */
 export async function listOpenTicketsForOwner(db: Database, ownerDiscordId: string): Promise<TicketRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(tickets)
-    .where(and(eq(tickets.ownerDiscordId, ownerDiscordId), inArray(tickets.status, ["open", "claimed"])))
+    .where(
+      and(
+        eq(tickets.tenantId, tenantId),
+        eq(tickets.ownerDiscordId, ownerDiscordId),
+        inArray(tickets.status, ["open", "claimed"]),
+      ),
+    )
     .orderBy(desc(tickets.createdAt));
 }
 
@@ -105,7 +125,8 @@ export async function listTickets(
   db: Database,
   filters: { status?: TicketRow["status"]; type?: TicketRow["type"]; ownerDiscordId?: string; page: number; pageSize: number },
 ): Promise<{ items: TicketRow[]; total: number }> {
-  const conditions: SQL[] = [];
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [eq(tickets.tenantId, tenantId)];
   if (filters.status) conditions.push(eq(tickets.status, filters.status));
   if (filters.type) conditions.push(eq(tickets.type, filters.type));
   if (filters.ownerDiscordId) conditions.push(eq(tickets.ownerDiscordId, filters.ownerDiscordId));
@@ -124,15 +145,20 @@ export async function listTickets(
 }
 
 export async function deleteTicket(db: DbExecutor, id: string): Promise<boolean> {
-  const rows = await db.delete(tickets).where(eq(tickets.id, id)).returning({ id: tickets.id });
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .delete(tickets)
+    .where(and(eq(tickets.id, id), eq(tickets.tenantId, tenantId)))
+    .returning({ id: tickets.id });
   return rows.length > 0;
 }
 
 export async function updateTicket(db: DbExecutor, id: string, patch: Partial<typeof tickets.$inferInsert>): Promise<TicketRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(tickets)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(tickets.id, id))
+    .where(and(eq(tickets.id, id), eq(tickets.tenantId, tenantId)))
     .returning();
   return rows[0] ?? null;
 }
@@ -149,9 +175,11 @@ export async function addTicketMessage(
     attachments?: TicketAttachment[];
   },
 ): Promise<TicketMessageRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(ticketMessages)
     .values({
+      tenantId,
       ticketId: input.ticketId,
       discordMessageId: input.discordMessageId ?? null,
       authorDiscordId: input.authorDiscordId,
@@ -167,18 +195,29 @@ export async function addTicketMessage(
 }
 
 export async function listTicketMessages(db: Database, ticketId: string): Promise<TicketMessageRow[]> {
-  return db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, ticketId)).orderBy(asc(ticketMessages.createdAt));
+  const tenantId = await requireTenantId(db);
+  return db
+    .select()
+    .from(ticketMessages)
+    .where(and(eq(ticketMessages.tenantId, tenantId), eq(ticketMessages.ticketId, ticketId)))
+    .orderBy(asc(ticketMessages.createdAt));
 }
 
 export async function addTicketEvent(
   db: DbExecutor,
   input: { ticketId: string; actorDiscordId: string; eventType: string; metadata?: Record<string, unknown> },
 ): Promise<void> {
-  await db.insert(ticketEvents).values({ ...input, metadata: input.metadata ?? {} });
+  const tenantId = await requireTenantId(db);
+  await db.insert(ticketEvents).values({ tenantId, ...input, metadata: input.metadata ?? {} });
 }
 
 export async function countTicketsByStatus(db: Database): Promise<Record<string, number>> {
-  const rows = await db.select({ status: tickets.status, value: count() }).from(tickets).groupBy(tickets.status);
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .select({ status: tickets.status, value: count() })
+    .from(tickets)
+    .where(eq(tickets.tenantId, tenantId))
+    .groupBy(tickets.status);
   return Object.fromEntries(rows.map((row) => [row.status, row.value]));
 }
 
@@ -187,15 +226,24 @@ export async function countTicketsByStatus(db: Database): Promise<Record<string,
 /* -------------------------------------------------------------------------- */
 
 export async function ensureEconomyAccount(db: DbExecutor, discordId: string): Promise<EconomyAccountRow> {
-  await db.insert(economyAccounts).values({ discordId }).onConflictDoNothing();
-  const rows = await (db as Db).select().from(economyAccounts).where(eq(economyAccounts.discordId, discordId));
+  const tenantId = await requireTenantId(db);
+  await db.insert(economyAccounts).values({ tenantId, discordId }).onConflictDoNothing();
+  const rows = await (db as Db)
+    .select()
+    .from(economyAccounts)
+    .where(and(eq(economyAccounts.tenantId, tenantId), eq(economyAccounts.discordId, discordId)));
   const row = rows[0];
   if (!row) throw new Error("economy account missing after upsert");
   return row;
 }
 
 export async function getEconomyAccount(db: Database, discordId: string): Promise<EconomyAccountRow | null> {
-  return (await db.query.economyAccounts.findFirst({ where: eq(economyAccounts.discordId, discordId) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.economyAccounts.findFirst({
+      where: and(eq(economyAccounts.tenantId, tenantId), eq(economyAccounts.discordId, discordId)),
+    })) ?? null
+  );
 }
 
 /** Thrown when a debit would take a balance below zero. */
@@ -238,7 +286,12 @@ export interface TransactionResult {
 
 /** Takes a row lock on the account so balance changes for one member serialise. */
 export async function lockAccount(db: DbTransaction, discordId: string): Promise<void> {
-  await db.select({ id: economyAccounts.id }).from(economyAccounts).where(eq(economyAccounts.discordId, discordId)).for("update");
+  const tenantId = await requireTenantId(db);
+  await db
+    .select({ id: economyAccounts.id })
+    .from(economyAccounts)
+    .where(and(eq(economyAccounts.tenantId, tenantId), eq(economyAccounts.discordId, discordId)))
+    .for("update");
 }
 
 /**
@@ -252,15 +305,24 @@ export async function lockAccount(db: DbTransaction, discordId: string): Promise
  */
 export async function applyTransaction(db: DbTransaction, input: TransactionInput): Promise<TransactionResult> {
   if (!Number.isSafeInteger(input.amount)) throw new Error("Economy amounts must be safe integers");
+  const tenantId = await requireTenantId(db);
   await ensureEconomyAccount(db, input.discordId);
   await lockAccount(db, input.discordId);
 
   const existing = await db
     .select()
     .from(economyTransactions)
-    .where(eq(economyTransactions.idempotencyKey, input.idempotencyKey));
+    .where(
+      and(
+        eq(economyTransactions.tenantId, tenantId),
+        eq(economyTransactions.idempotencyKey, input.idempotencyKey),
+      ),
+    );
   if (existing[0]) {
-    const rows = await db.select().from(economyAccounts).where(eq(economyAccounts.discordId, input.discordId));
+    const rows = await db
+      .select()
+      .from(economyAccounts)
+      .where(and(eq(economyAccounts.tenantId, tenantId), eq(economyAccounts.discordId, input.discordId)));
     const account = rows[0];
     if (!account) throw new Error("economy account missing after upsert");
     return { account, transaction: existing[0], duplicate: true };
@@ -277,6 +339,7 @@ export async function applyTransaction(db: DbTransaction, input: TransactionInpu
     })
     .where(
       and(
+        eq(economyAccounts.tenantId, tenantId),
         eq(economyAccounts.discordId, input.discordId),
         sql`${economyAccounts.balance} + ${delta} >= 0`,
         sql`${economyAccounts.balance} + ${delta} <= ${ECONOMY_MAX_BALANCE}`,
@@ -291,6 +354,7 @@ export async function applyTransaction(db: DbTransaction, input: TransactionInpu
   const rows = await db
     .insert(economyTransactions)
     .values({
+      tenantId,
       accountId: account.id,
       discordId: input.discordId,
       type: input.type,
@@ -313,13 +377,20 @@ export async function setClaimTimestamp(
   field: "lastDailyAt" | "lastWeeklyAt",
   when: Date,
 ): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const column = field === "lastDailyAt" ? economyAccounts.lastDailyAt : economyAccounts.lastWeeklyAt;
   // Only set the timestamp when the previous claim is outside the cooldown.
   const cooldownMs = field === "lastDailyAt" ? DAILY_COOLDOWN_MS : WEEKLY_COOLDOWN_MS;
   const rows = await db
     .update(economyAccounts)
     .set({ [field]: when, updatedAt: new Date() })
-    .where(and(eq(economyAccounts.discordId, discordId), sql`(${column} IS NULL OR ${column} <= ${new Date(when.getTime() - cooldownMs)})`))
+    .where(
+      and(
+        eq(economyAccounts.tenantId, tenantId),
+        eq(economyAccounts.discordId, discordId),
+        sql`(${column} IS NULL OR ${column} <= ${new Date(when.getTime() - cooldownMs)})`,
+      ),
+    )
     .returning({ id: economyAccounts.id });
   return rows.length > 0;
 }
@@ -328,7 +399,11 @@ export async function listTransactions(
   db: Database,
   filters: { discordId: string; page: number; pageSize: number },
 ): Promise<{ items: EconomyTransactionRow[]; total: number }> {
-  const where = eq(economyTransactions.discordId, filters.discordId);
+  const tenantId = await requireTenantId(db);
+  const where = and(
+    eq(economyTransactions.tenantId, tenantId),
+    eq(economyTransactions.discordId, filters.discordId),
+  );
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -343,28 +418,46 @@ export async function listTransactions(
 }
 
 export async function getEconomyLeaderboard(db: Database, limit = 25): Promise<EconomyAccountRow[]> {
-  return db.select().from(economyAccounts).orderBy(desc(economyAccounts.balance)).limit(limit);
+  const tenantId = await requireTenantId(db);
+  return db
+    .select()
+    .from(economyAccounts)
+    .where(eq(economyAccounts.tenantId, tenantId))
+    .orderBy(desc(economyAccounts.balance))
+    .limit(limit);
 }
 
 export async function listShopItems(db: Database, enabledOnly = false): Promise<ShopItemRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(shopItems)
-    .where(enabledOnly ? eq(shopItems.enabled, true) : undefined)
+    .where(
+      enabledOnly
+        ? and(eq(shopItems.tenantId, tenantId), eq(shopItems.enabled, true))
+        : eq(shopItems.tenantId, tenantId),
+    )
     .orderBy(asc(shopItems.price));
 }
 
 export async function getShopItem(db: Database, id: string): Promise<ShopItemRow | null> {
-  return (await db.query.shopItems.findFirst({ where: eq(shopItems.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.shopItems.findFirst({
+      where: and(eq(shopItems.id, id), eq(shopItems.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function createShopItem(
   db: DbExecutor,
   input: { name: string; description?: string | null; price: number; type: ShopItemRow["type"]; roleId?: string | null; stock?: number | null },
 ): Promise<ShopItemRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(shopItems)
     .values({
+      tenantId,
       name: input.name,
       description: input.description ?? null,
       price: input.price,
@@ -379,20 +472,28 @@ export async function createShopItem(
 }
 
 export async function decrementStock(db: DbTransaction, itemId: string): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(shopItems)
     .set({ stock: sql`${shopItems.stock} - 1`, updatedAt: new Date() })
-    .where(and(eq(shopItems.id, itemId), sql`(${shopItems.stock} IS NULL OR ${shopItems.stock} > 0)`))
+    .where(
+      and(
+        eq(shopItems.tenantId, tenantId),
+        eq(shopItems.id, itemId),
+        sql`(${shopItems.stock} IS NULL OR ${shopItems.stock} > 0)`,
+      ),
+    )
     .returning({ id: shopItems.id });
   return rows.length > 0;
 }
 
 export async function addInventoryItem(db: DbTransaction, discordId: string, itemId: string, quantity = 1): Promise<void> {
+  const tenantId = await requireTenantId(db);
   await db
     .insert(inventoryItems)
-    .values({ discordId, itemId, quantity })
+    .values({ tenantId, discordId, itemId, quantity })
     .onConflictDoUpdate({
-      target: [inventoryItems.discordId, inventoryItems.itemId],
+      target: [inventoryItems.tenantId, inventoryItems.discordId, inventoryItems.itemId],
       set: { quantity: sql`${inventoryItems.quantity} + ${quantity}` },
     });
 }
@@ -402,7 +503,12 @@ export async function addInventoryItem(db: DbTransaction, discordId: string, ite
  * zero. Returns false when the member does not hold that many units.
  */
 export async function removeInventoryItem(db: DbTransaction, discordId: string, itemId: string, quantity = 1): Promise<boolean> {
-  const match = and(eq(inventoryItems.discordId, discordId), eq(inventoryItems.itemId, itemId));
+  const tenantId = await requireTenantId(db);
+  const match = and(
+    eq(inventoryItems.tenantId, tenantId),
+    eq(inventoryItems.discordId, discordId),
+    eq(inventoryItems.itemId, itemId),
+  );
   const rows = await db.select({ quantity: inventoryItems.quantity }).from(inventoryItems).where(match).for("update");
   const row = rows[0];
   if (!row || row.quantity < quantity) return false;
@@ -414,18 +520,26 @@ export async function removeInventoryItem(db: DbTransaction, discordId: string, 
 
 /** Puts one unit back in stock. Unlimited stock (NULL) stays NULL. */
 export async function incrementStock(db: DbTransaction, itemId: string): Promise<void> {
+  const tenantId = await requireTenantId(db);
   await db
     .update(shopItems)
     .set({ stock: sql`${shopItems.stock} + 1`, updatedAt: new Date() })
-    .where(and(eq(shopItems.id, itemId), sql`${shopItems.stock} IS NOT NULL`));
+    .where(
+      and(
+        eq(shopItems.tenantId, tenantId),
+        eq(shopItems.id, itemId),
+        sql`${shopItems.stock} IS NOT NULL`,
+      ),
+    );
 }
 
 export async function listInventory(db: Database, discordId: string): Promise<(InventoryItemRow & { item: ShopItemRow })[]> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ inventory: inventoryItems, item: shopItems })
     .from(inventoryItems)
     .innerJoin(shopItems, eq(inventoryItems.itemId, shopItems.id))
-    .where(eq(inventoryItems.discordId, discordId));
+    .where(and(eq(inventoryItems.tenantId, tenantId), eq(inventoryItems.discordId, discordId)));
   return rows.map((row) => ({ ...row.inventory, item: row.item }));
 }
 
@@ -434,12 +548,18 @@ export async function listInventory(db: Database, discordId: string): Promise<(I
 /* -------------------------------------------------------------------------- */
 
 export async function getLevelProfile(db: DbExecutor, discordId: string): Promise<LevelProfileRow | null> {
-  return (await db.query.levelProfiles.findFirst({ where: eq(levelProfiles.discordId, discordId) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.levelProfiles.findFirst({
+      where: and(eq(levelProfiles.tenantId, tenantId), eq(levelProfiles.discordId, discordId)),
+    })) ?? null
+  );
 }
 
 /** Adds XP atomically and returns the new profile. */
 export async function addXp(db: DbTransaction, discordId: string, xp: number, level: number, when: Date): Promise<LevelProfileRow> {
-  await db.insert(levelProfiles).values({ discordId }).onConflictDoNothing();
+  const tenantId = await requireTenantId(db);
+  await db.insert(levelProfiles).values({ tenantId, discordId }).onConflictDoNothing();
   const rows = await db
     .update(levelProfiles)
     .set({
@@ -450,7 +570,7 @@ export async function addXp(db: DbTransaction, discordId: string, xp: number, le
       lastMessageAt: when,
       updatedAt: when,
     })
-    .where(eq(levelProfiles.discordId, discordId))
+    .where(and(eq(levelProfiles.tenantId, tenantId), eq(levelProfiles.discordId, discordId)))
     .returning();
   const row = rows[0];
   if (!row) throw new Error("level profile missing after upsert");
@@ -458,42 +578,56 @@ export async function addXp(db: DbTransaction, discordId: string, xp: number, le
 }
 
 export async function recordMessage(db: DbTransaction, discordId: string, when: Date): Promise<void> {
+  const tenantId = await requireTenantId(db);
   await db
     .insert(levelProfiles)
-    .values({ discordId, messageCount: 1, lastMessageAt: when })
+    .values({ tenantId, discordId, messageCount: 1, lastMessageAt: when })
     .onConflictDoUpdate({
-      target: levelProfiles.discordId,
+      target: [levelProfiles.tenantId, levelProfiles.discordId],
       set: { messageCount: sql`${levelProfiles.messageCount} + 1`, lastMessageAt: when, updatedAt: when },
     });
 }
 
 export async function getLevelLeaderboard(db: Database, limit = 25): Promise<LevelProfileRow[]> {
-  return db.select().from(levelProfiles).orderBy(desc(levelProfiles.xp)).limit(limit);
+  const tenantId = await requireTenantId(db);
+  return db
+    .select()
+    .from(levelProfiles)
+    .where(eq(levelProfiles.tenantId, tenantId))
+    .orderBy(desc(levelProfiles.xp))
+    .limit(limit);
 }
 
 export async function listAchievements(db: Database, enabledOnly = false): Promise<AchievementRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(achievements)
-    .where(enabledOnly ? eq(achievements.enabled, true) : undefined)
+    .where(
+      enabledOnly
+        ? and(eq(achievements.tenantId, tenantId), eq(achievements.enabled, true))
+        : eq(achievements.tenantId, tenantId),
+    )
     .orderBy(asc(achievements.name));
 }
 
 export async function grantAchievement(db: DbExecutor, discordId: string, achievementId: string): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(memberAchievements)
-    .values({ discordId, achievementId })
+    .values({ tenantId, discordId, achievementId })
     .onConflictDoNothing()
     .returning({ id: memberAchievements.id });
   return rows.length > 0;
 }
 
 export async function listMemberAchievements(db: Database, discordId: string): Promise<AchievementRow[]> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ achievement: achievements })
     .from(memberAchievements)
     .innerJoin(achievements, eq(memberAchievements.achievementId, achievements.id))
-    .where(eq(memberAchievements.discordId, discordId));
+    .where(and(eq(memberAchievements.tenantId, tenantId), eq(memberAchievements.discordId, discordId)));
   return rows.map((row) => row.achievement);
 }
 
@@ -516,9 +650,11 @@ export async function createGiveaway(
     requirements?: GiveawayRequirements;
   },
 ): Promise<GiveawayRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(giveaways)
     .values({
+      tenantId,
       guildId: input.guildId,
       channelId: input.channelId,
       title: input.title,
@@ -537,39 +673,54 @@ export async function createGiveaway(
 }
 
 export async function getGiveaway(db: Database, id: string): Promise<GiveawayRow | null> {
-  return (await db.query.giveaways.findFirst({ where: eq(giveaways.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.giveaways.findFirst({
+      where: and(eq(giveaways.id, id), eq(giveaways.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function updateGiveaway(db: DbExecutor, id: string, patch: Partial<typeof giveaways.$inferInsert>): Promise<GiveawayRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(giveaways)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(giveaways.id, id))
+    .where(and(eq(giveaways.id, id), eq(giveaways.tenantId, tenantId)))
     .returning();
   return rows[0] ?? null;
 }
 
 export async function enterGiveaway(db: DbExecutor, giveawayId: string, discordId: string, weight = 1): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(giveawayEntries)
-    .values({ giveawayId, discordId, weight })
+    .values({ tenantId, giveawayId, discordId, weight })
     .onConflictDoNothing()
     .returning({ id: giveawayEntries.id });
   return rows.length > 0;
 }
 
 export async function listGiveawayEntries(db: Database, giveawayId: string): Promise<{ discordId: string; weight: number }[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select({ discordId: giveawayEntries.discordId, weight: giveawayEntries.weight })
     .from(giveawayEntries)
-    .where(eq(giveawayEntries.giveawayId, giveawayId));
+    .where(and(eq(giveawayEntries.tenantId, tenantId), eq(giveawayEntries.giveawayId, giveawayId)));
 }
 
 export async function listDueGiveaways(db: Database, now = new Date()): Promise<GiveawayRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(giveaways)
-    .where(and(inArray(giveaways.status, ["scheduled", "active"]), lte(giveaways.endsAt, now)));
+    .where(
+      and(
+        eq(giveaways.tenantId, tenantId),
+        inArray(giveaways.status, ["scheduled", "active"]),
+        lte(giveaways.endsAt, now),
+      ),
+    );
 }
 
 /**
@@ -581,11 +732,13 @@ export async function listGiveawaysEndingSoon(
   now: Date,
   until: Date,
 ): Promise<GiveawayRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(giveaways)
     .where(
       and(
+        eq(giveaways.tenantId, tenantId),
         inArray(giveaways.status, ["scheduled", "active"]),
         gt(giveaways.endsAt, now),
         lte(giveaways.endsAt, until),
@@ -600,10 +753,11 @@ export async function markGiveawayReminderSent(
   id: string,
   at = new Date(),
 ): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(giveaways)
     .set({ endingReminderAt: at, updatedAt: at })
-    .where(and(eq(giveaways.id, id), isNull(giveaways.endingReminderAt)))
+    .where(and(eq(giveaways.tenantId, tenantId), eq(giveaways.id, id), isNull(giveaways.endingReminderAt)))
     .returning({ id: giveaways.id });
   return rows.length > 0;
 }
@@ -612,7 +766,10 @@ export async function listGiveaways(
   db: Database,
   filters: { status?: GiveawayRow["status"]; page: number; pageSize: number },
 ): Promise<{ items: GiveawayRow[]; total: number }> {
-  const where = filters.status ? eq(giveaways.status, filters.status) : undefined;
+  const tenantId = await requireTenantId(db);
+  const where = filters.status
+    ? and(eq(giveaways.tenantId, tenantId), eq(giveaways.status, filters.status))
+    : eq(giveaways.tenantId, tenantId);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -634,21 +791,28 @@ export async function createSuggestion(
   db: DbExecutor,
   input: { guildId: string; channelId?: string | null; authorDiscordId: string; content: string },
 ): Promise<SuggestionRow> {
-  const rows = await db.insert(suggestions).values(input).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db.insert(suggestions).values({ ...input, tenantId }).returning();
   const row = rows[0];
   if (!row) throw new Error("createSuggestion returned no row");
   return row;
 }
 
 export async function getSuggestion(db: Database, id: string): Promise<SuggestionRow | null> {
-  return (await db.query.suggestions.findFirst({ where: eq(suggestions.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.suggestions.findFirst({
+      where: and(eq(suggestions.id, id), eq(suggestions.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function updateSuggestion(db: DbExecutor, id: string, patch: Partial<typeof suggestions.$inferInsert>): Promise<SuggestionRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(suggestions)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(suggestions.id, id))
+    .where(and(eq(suggestions.id, id), eq(suggestions.tenantId, tenantId)))
     .returning();
   return rows[0] ?? null;
 }
@@ -658,9 +822,10 @@ export async function updateSuggestion(db: DbExecutor, id: string, patch: Partia
  * recomputed from the vote rows inside the same transaction.
  */
 export async function voteSuggestion(db: DbTransaction, suggestionId: string, discordId: string, value: 1 | -1): Promise<SuggestionRow> {
+  const tenantId = await requireTenantId(db);
   await db
     .insert(suggestionVotes)
-    .values({ suggestionId, discordId, value })
+    .values({ tenantId, suggestionId, discordId, value })
     .onConflictDoUpdate({ target: [suggestionVotes.suggestionId, suggestionVotes.discordId], set: { value } });
   await db
     .update(suggestions)
@@ -669,8 +834,11 @@ export async function voteSuggestion(db: DbTransaction, suggestionId: string, di
       downvotes: sql`(SELECT count(*)::int FROM ${suggestionVotes} WHERE ${suggestionVotes.suggestionId} = ${suggestionId} AND ${suggestionVotes.value} = -1)`,
       updatedAt: new Date(),
     })
-    .where(eq(suggestions.id, suggestionId));
-  const rows = await db.select().from(suggestions).where(eq(suggestions.id, suggestionId));
+    .where(and(eq(suggestions.id, suggestionId), eq(suggestions.tenantId, tenantId)));
+  const rows = await db
+    .select()
+    .from(suggestions)
+    .where(and(eq(suggestions.id, suggestionId), eq(suggestions.tenantId, tenantId)));
   const row = rows[0];
   if (!row) throw new Error("suggestion missing after vote");
   return row;
@@ -680,7 +848,10 @@ export async function listSuggestions(
   db: Database,
   filters: { status?: SuggestionRow["status"]; page: number; pageSize: number },
 ): Promise<{ items: SuggestionRow[]; total: number }> {
-  const where = filters.status ? eq(suggestions.status, filters.status) : undefined;
+  const tenantId = await requireTenantId(db);
+  const where = filters.status
+    ? and(eq(suggestions.tenantId, tenantId), eq(suggestions.status, filters.status))
+    : eq(suggestions.tenantId, tenantId);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -707,28 +878,49 @@ export async function createPoll(
     createdBy: string;
   },
 ): Promise<PollRow> {
-  const rows = await db.insert(polls).values({ ...input, endsAt: input.endsAt ?? null }).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db.insert(polls).values({ ...input, tenantId, endsAt: input.endsAt ?? null }).returning();
   const row = rows[0];
   if (!row) throw new Error("createPoll returned no row");
   return row;
 }
 
 export async function getPoll(db: Database, id: string): Promise<PollRow | null> {
-  return (await db.query.polls.findFirst({ where: eq(polls.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.polls.findFirst({
+      where: and(eq(polls.id, id), eq(polls.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function updatePoll(db: DbExecutor, id: string, patch: Partial<typeof polls.$inferInsert>): Promise<PollRow | null> {
-  const rows = await db.update(polls).set(patch).where(eq(polls.id, id)).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .update(polls)
+    .set(patch)
+    .where(and(eq(polls.id, id), eq(polls.tenantId, tenantId)))
+    .returning();
   return rows[0] ?? null;
 }
 
 export async function listDuePolls(db: Database, now = new Date()): Promise<PollRow[]> {
-  return db.select().from(polls).where(and(eq(polls.status, "active"), lte(polls.endsAt, now)));
+  const tenantId = await requireTenantId(db);
+  return db
+    .select()
+    .from(polls)
+    .where(
+      and(eq(polls.tenantId, tenantId), eq(polls.status, "active"), lte(polls.endsAt, now)),
+    );
 }
 
 /** Replaces the member's votes. Returns false when the option is unknown. */
 export async function castPollVote(db: DbTransaction, pollId: string, discordId: string, optionIds: string[]): Promise<boolean> {
-  const rows = await db.select().from(polls).where(eq(polls.id, pollId));
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .select()
+    .from(polls)
+    .where(and(eq(polls.id, pollId), eq(polls.tenantId, tenantId)));
   const poll = rows[0];
   if (!poll) return false;
   const valid = new Set(poll.options.map((option) => option.id));
@@ -737,15 +929,16 @@ export async function castPollVote(db: DbTransaction, pollId: string, discordId:
   if (!poll.multipleChoice && chosen.length > 1) return false;
 
   await db.delete(pollVotes).where(and(eq(pollVotes.pollId, pollId), eq(pollVotes.discordId, discordId)));
-  await db.insert(pollVotes).values(chosen.map((optionId) => ({ pollId, discordId, optionId })));
+  await db.insert(pollVotes).values(chosen.map((optionId) => ({ tenantId, pollId, discordId, optionId })));
   return true;
 }
 
 export async function getPollResults(db: Database, pollId: string): Promise<Record<string, number>> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ optionId: pollVotes.optionId, value: count() })
     .from(pollVotes)
-    .where(eq(pollVotes.pollId, pollId))
+    .where(and(eq(pollVotes.tenantId, tenantId), eq(pollVotes.pollId, pollId)))
     .groupBy(pollVotes.optionId);
   return Object.fromEntries(rows.map((row) => [row.optionId, row.value]));
 }
@@ -754,7 +947,10 @@ export async function listPolls(
   db: Database,
   filters: { status?: PollRow["status"]; page: number; pageSize: number },
 ): Promise<{ items: PollRow[]; total: number }> {
-  const where = filters.status ? eq(polls.status, filters.status) : undefined;
+  const tenantId = await requireTenantId(db);
+  const where = filters.status
+    ? and(eq(polls.tenantId, tenantId), eq(polls.status, filters.status))
+    : eq(polls.tenantId, tenantId);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -786,9 +982,11 @@ export async function createEvent(
     maxParticipants?: number | null;
   },
 ): Promise<EventRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(events)
     .values({
+      tenantId,
       guildId: input.guildId,
       channelId: input.channelId ?? null,
       title: input.title,
@@ -806,16 +1004,23 @@ export async function createEvent(
 }
 
 export async function getEvent(db: Database, id: string): Promise<EventRow | null> {
-  return (await db.query.events.findFirst({ where: eq(events.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.events.findFirst({
+      where: and(eq(events.id, id), eq(events.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 /** Scheduled events that start between `from` and `to` and have no reminder yet. */
 export async function listEventsStartingSoon(db: Database, from: Date, to: Date): Promise<EventRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(events)
     .where(
       and(
+        eq(events.tenantId, tenantId),
         eq(events.status, "scheduled"),
         isNull(events.reminderSentAt),
         gte(events.startsAt, from),
@@ -826,10 +1031,11 @@ export async function listEventsStartingSoon(db: Database, from: Date, to: Date)
 }
 
 export async function updateEvent(db: DbExecutor, id: string, patch: Partial<typeof events.$inferInsert>): Promise<EventRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(events)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(events.id, id))
+    .where(and(eq(events.id, id), eq(events.tenantId, tenantId)))
     .returning();
   return rows[0] ?? null;
 }
@@ -838,7 +1044,10 @@ export async function listEvents(
   db: Database,
   filters: { status?: EventRow["status"]; page: number; pageSize: number },
 ): Promise<{ items: EventRow[]; total: number }> {
-  const where = filters.status ? eq(events.status, filters.status) : undefined;
+  const tenantId = await requireTenantId(db);
+  const where = filters.status
+    ? and(eq(events.tenantId, tenantId), eq(events.status, filters.status))
+    : eq(events.tenantId, tenantId);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -857,18 +1066,27 @@ export async function listEvents(
 /* -------------------------------------------------------------------------- */
 
 export async function getStarboardEntry(db: Database, sourceMessageId: string): Promise<StarboardEntryRow | null> {
-  return (await db.query.starboardEntries.findFirst({ where: eq(starboardEntries.sourceMessageId, sourceMessageId) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.starboardEntries.findFirst({
+      where: and(
+        eq(starboardEntries.tenantId, tenantId),
+        eq(starboardEntries.sourceMessageId, sourceMessageId),
+      ),
+    })) ?? null
+  );
 }
 
 export async function upsertStarboardEntry(
   db: DbExecutor,
   input: { guildId: string; sourceChannelId: string; sourceMessageId: string; authorDiscordId: string; stars: number },
 ): Promise<StarboardEntryRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(starboardEntries)
-    .values(input)
+    .values({ ...input, tenantId })
     .onConflictDoUpdate({
-      target: starboardEntries.sourceMessageId,
+      target: [starboardEntries.tenantId, starboardEntries.sourceMessageId],
       set: { stars: input.stars, updatedAt: new Date() },
     })
     .returning();
@@ -878,14 +1096,16 @@ export async function upsertStarboardEntry(
 }
 
 export async function listStarboard(db: Database, page: number, pageSize: number): Promise<{ items: StarboardEntryRow[]; total: number }> {
+  const tenantId = await requireTenantId(db);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
       .from(starboardEntries)
+      .where(eq(starboardEntries.tenantId, tenantId))
       .orderBy(desc(starboardEntries.stars))
       .limit(pageSize)
       .offset((page - 1) * pageSize),
-    db.select({ value: count() }).from(starboardEntries),
+    db.select({ value: count() }).from(starboardEntries).where(eq(starboardEntries.tenantId, tenantId)),
   ]);
   return { items: rows, total: totalRow[0]?.value ?? 0 };
 }
@@ -908,9 +1128,11 @@ export async function createRoleConfig(
     config?: Record<string, unknown>;
   },
 ): Promise<RoleConfigRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(roleConfig)
     .values({
+      tenantId,
       guildId: input.guildId,
       type: input.type,
       roleId: input.roleId,
@@ -928,19 +1150,30 @@ export async function createRoleConfig(
 }
 
 export async function listRoleConfigs(db: Database, type?: RoleConfigRow["type"]): Promise<RoleConfigRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(roleConfig)
-    .where(type ? eq(roleConfig.type, type) : undefined)
+    .where(type ? and(eq(roleConfig.tenantId, tenantId), eq(roleConfig.type, type)) : eq(roleConfig.tenantId, tenantId))
     .orderBy(asc(roleConfig.label));
 }
 
 export async function findRoleConfigsForMessage(db: Database, messageId: string): Promise<RoleConfigRow[]> {
-  return db.select().from(roleConfig).where(and(eq(roleConfig.messageId, messageId), eq(roleConfig.enabled, true)));
+  const tenantId = await requireTenantId(db);
+  return db
+    .select()
+    .from(roleConfig)
+    .where(
+      and(eq(roleConfig.tenantId, tenantId), eq(roleConfig.messageId, messageId), eq(roleConfig.enabled, true)),
+    );
 }
 
 export async function deleteRoleConfig(db: DbExecutor, id: string): Promise<boolean> {
-  const rows = await db.delete(roleConfig).where(eq(roleConfig.id, id)).returning({ id: roleConfig.id });
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .delete(roleConfig)
+    .where(and(eq(roleConfig.id, id), eq(roleConfig.tenantId, tenantId)))
+    .returning({ id: roleConfig.id });
   return rows.length > 0;
 }
 
@@ -948,9 +1181,10 @@ export async function createTemporaryRole(
   db: DbExecutor,
   input: { discordId: string; roleId: string; assignedBy: string; reason?: string | null; expiresAt: Date },
 ): Promise<TemporaryRoleRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(temporaryRoles)
-    .values({ discordId: input.discordId, roleId: input.roleId, assignedBy: input.assignedBy, reason: input.reason ?? null, expiresAt: input.expiresAt })
+    .values({ tenantId, discordId: input.discordId, roleId: input.roleId, assignedBy: input.assignedBy, reason: input.reason ?? null, expiresAt: input.expiresAt })
     .returning();
   const row = rows[0];
   if (!row) throw new Error("createTemporaryRole returned no row");
@@ -958,40 +1192,67 @@ export async function createTemporaryRole(
 }
 
 export async function listDueTemporaryRoles(db: Database, now = new Date()): Promise<TemporaryRoleRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(temporaryRoles)
-    .where(and(eq(temporaryRoles.status, "active"), lte(temporaryRoles.expiresAt, now)));
+    .where(
+      and(
+        eq(temporaryRoles.tenantId, tenantId),
+        eq(temporaryRoles.status, "active"),
+        lte(temporaryRoles.expiresAt, now),
+      ),
+    );
 }
 
 export async function endTemporaryRole(db: DbExecutor, id: string, status: "expired" | "removed"): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(temporaryRoles)
     .set({ status, endedAt: new Date() })
-    .where(and(eq(temporaryRoles.id, id), eq(temporaryRoles.status, "active")))
+    .where(
+      and(
+        eq(temporaryRoles.tenantId, tenantId),
+        eq(temporaryRoles.id, id),
+        eq(temporaryRoles.status, "active"),
+      ),
+    )
     .returning({ id: temporaryRoles.id });
   return rows.length > 0;
 }
 
 export async function listTemporaryRoles(db: Database, discordId: string): Promise<TemporaryRoleRow[]> {
-  return db.select().from(temporaryRoles).where(eq(temporaryRoles.discordId, discordId)).orderBy(desc(temporaryRoles.createdAt));
+  const tenantId = await requireTenantId(db);
+  return db
+    .select()
+    .from(temporaryRoles)
+    .where(and(eq(temporaryRoles.tenantId, tenantId), eq(temporaryRoles.discordId, discordId)))
+    .orderBy(desc(temporaryRoles.createdAt));
 }
 
 export async function createAnnouncement(
   db: DbExecutor,
   input: { guildId: string; channelId: string; content: string; scheduledFor: Date; createdBy: string },
 ): Promise<ScheduledAnnouncementRow> {
-  const rows = await db.insert(scheduledAnnouncements).values(input).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db.insert(scheduledAnnouncements).values({ ...input, tenantId }).returning();
   const row = rows[0];
   if (!row) throw new Error("createAnnouncement returned no row");
   return row;
 }
 
 export async function listDueAnnouncements(db: Database, now = new Date()): Promise<ScheduledAnnouncementRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(scheduledAnnouncements)
-    .where(and(eq(scheduledAnnouncements.status, "pending"), lte(scheduledAnnouncements.scheduledFor, now)))
+    .where(
+      and(
+        eq(scheduledAnnouncements.tenantId, tenantId),
+        eq(scheduledAnnouncements.status, "pending"),
+        lte(scheduledAnnouncements.scheduledFor, now),
+      ),
+    )
     .orderBy(asc(scheduledAnnouncements.scheduledFor));
 }
 
@@ -1000,7 +1261,12 @@ export async function updateAnnouncement(
   id: string,
   patch: Partial<typeof scheduledAnnouncements.$inferInsert>,
 ): Promise<ScheduledAnnouncementRow | null> {
-  const rows = await db.update(scheduledAnnouncements).set(patch).where(eq(scheduledAnnouncements.id, id)).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .update(scheduledAnnouncements)
+    .set(patch)
+    .where(and(eq(scheduledAnnouncements.id, id), eq(scheduledAnnouncements.tenantId, tenantId)))
+    .returning();
   return rows[0] ?? null;
 }
 
@@ -1008,7 +1274,10 @@ export async function listAnnouncements(
   db: Database,
   filters: { status?: ScheduledAnnouncementRow["status"]; page: number; pageSize: number },
 ): Promise<{ items: ScheduledAnnouncementRow[]; total: number }> {
-  const where = filters.status ? eq(scheduledAnnouncements.status, filters.status) : undefined;
+  const tenantId = await requireTenantId(db);
+  const where = filters.status
+    ? and(eq(scheduledAnnouncements.tenantId, tenantId), eq(scheduledAnnouncements.status, filters.status))
+    : eq(scheduledAnnouncements.tenantId, tenantId);
   const [rows, totalRow] = await Promise.all([
     db
       .select()
@@ -1023,10 +1292,14 @@ export async function listAnnouncements(
 }
 
 export async function setBirthday(db: DbExecutor, discordId: string, month: number, day: number, year: number | null): Promise<BirthdayRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(memberBirthdays)
-    .values({ discordId, month, day, year })
-    .onConflictDoUpdate({ target: memberBirthdays.discordId, set: { month, day, year, updatedAt: new Date() } })
+    .values({ tenantId, discordId, month, day, year })
+    .onConflictDoUpdate({
+      target: [memberBirthdays.tenantId, memberBirthdays.discordId],
+      set: { month, day, year, updatedAt: new Date() },
+    })
     .returning();
   const row = rows[0];
   if (!row) throw new Error("setBirthday returned no row");
@@ -1034,21 +1307,34 @@ export async function setBirthday(db: DbExecutor, discordId: string, month: numb
 }
 
 export async function listBirthdaysForDate(db: Database, month: number, day: number): Promise<BirthdayRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(memberBirthdays)
-    .where(and(eq(memberBirthdays.month, month), eq(memberBirthdays.day, day)));
+    .where(
+      and(
+        eq(memberBirthdays.tenantId, tenantId),
+        eq(memberBirthdays.month, month),
+        eq(memberBirthdays.day, day),
+      ),
+    );
 }
 
 export async function deleteBirthday(db: DbExecutor, discordId: string): Promise<boolean> {
-  const rows = await db.delete(memberBirthdays).where(eq(memberBirthdays.discordId, discordId)).returning({ discordId: memberBirthdays.discordId });
+  const tenantId = await requireTenantId(db);
+  const rows = await db
+    .delete(memberBirthdays)
+    .where(and(eq(memberBirthdays.tenantId, tenantId), eq(memberBirthdays.discordId, discordId)))
+    .returning({ discordId: memberBirthdays.discordId });
   return rows.length > 0;
 }
 
 /** Sum of every balance, used for the economy overview. */
 export async function getEconomyTotals(db: Database): Promise<{ accounts: number; totalBalance: number }> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ accounts: count(), totalBalance: sql<number>`coalesce(sum(${economyAccounts.balance}), 0)::bigint` })
-    .from(economyAccounts);
+    .from(economyAccounts)
+    .where(eq(economyAccounts.tenantId, tenantId));
   return { accounts: rows[0]?.accounts ?? 0, totalBalance: Number(rows[0]?.totalBalance ?? 0) };
 }

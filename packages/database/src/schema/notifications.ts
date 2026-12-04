@@ -1,10 +1,12 @@
 import { sql } from "drizzle-orm";
+import { tenantRef } from "./tenant.js";
 import {
   boolean,
   check,
   index,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -29,7 +31,8 @@ import {
 export const notificationRoutes = pgTable(
   "notification_routes",
   {
-    category: text("category").primaryKey(),
+    tenantId: tenantRef(),
+    category: text("category").notNull(),
     channelId: text("channel_id"),
     enabled: boolean("enabled").notNull().default(true),
     updatedBy: text("updated_by"),
@@ -37,6 +40,7 @@ export const notificationRoutes = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    primaryKey({ columns: [table.tenantId, table.category] }),
     check(
       "notification_routes_category_format",
       sql`${table.category} ~ '^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$'`,
@@ -109,6 +113,7 @@ export const channelSetupOperations = pgTable(
   "channel_setup_operations",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     status: text("status").$type<ChannelSetupStatus>().notNull().default("draft"),
     items: jsonb("items").$type<ChannelSetupItem[]>().notNull().default([]),
@@ -127,9 +132,9 @@ export const channelSetupOperations = pgTable(
     // At most one run per guild: a second confirmation cannot start while
     // another is applying changes, so concurrent requests cannot duplicate.
     uniqueIndex("channel_setup_operations_running_uniq")
-      .on(table.guildId)
+      .on(table.tenantId)
       .where(sql`${table.status} = 'running'`),
-    index("channel_setup_operations_guild_idx").on(table.guildId, table.createdAt),
+    index("channel_setup_operations_guild_idx").on(table.tenantId, table.createdAt),
     check(
       "channel_setup_operations_status_check",
       sql`${table.status} IN ('draft','confirmed','running','completed','partial','failed')`,
@@ -150,6 +155,7 @@ export const managedChannels = pgTable(
   "managed_channels",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: tenantRef(),
     guildId: text("guild_id").notNull(),
     channelId: text("channel_id").notNull(),
     parentChannelId: text("parent_channel_id"),
@@ -166,8 +172,8 @@ export const managedChannels = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    uniqueIndex("managed_channels_guild_channel_uniq").on(table.guildId, table.channelId),
-    index("managed_channels_purpose_idx").on(table.guildId, table.purpose),
+    uniqueIndex("managed_channels_guild_channel_uniq").on(table.tenantId, table.channelId),
+    index("managed_channels_purpose_idx").on(table.tenantId, table.purpose),
     check("managed_channels_kind_check", sql`${table.kind} IN ('category','text')`),
     check(
       "managed_channels_visibility_check",

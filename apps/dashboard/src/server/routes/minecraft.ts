@@ -79,6 +79,9 @@ export function handleCreateServer(request: Request, deps: RouteDeps): Promise<R
     const guarded = await guard(request, deps, OWNER_MUTATION);
     if (isResponse(guarded)) return guarded;
     enforceRateLimit(mutationRateLimiters.minecraft, limitKey(request, deps, guarded.session.discordId));
+    // The plan decides both whether monitoring is included and how many
+    // servers the tenant may register.
+    await deps.services.entitlements.assertCanAddMinecraftServer(guarded.tenant!.id);
     const body = await readJson(request, createSchema);
     for (const channelId of [
       body.notificationChannelId,

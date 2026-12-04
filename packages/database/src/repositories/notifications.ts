@@ -9,6 +9,7 @@ import {
   type ChannelSetupRole,
   type ChannelSetupStatus,
 } from "../schema/notifications.js";
+import { requireTenantId } from "../tenant-scope.js";
 
 export type NotificationRouteRow = typeof notificationRoutes.$inferSelect;
 export type NotificationDeliveryRow = typeof notificationDeliveries.$inferSelect;
@@ -20,26 +21,43 @@ export type ManagedChannelRow = typeof managedChannels.$inferSelect;
 /* -------------------------------------------------------------------------- */
 
 export async function listNotificationRoutes(db: DbExecutor): Promise<NotificationRouteRow[]> {
-  return db.select().from(notificationRoutes).orderBy(asc(notificationRoutes.category));
+  const tenantId = await requireTenantId(db);
+  return db
+    .select()
+    .from(notificationRoutes)
+    .where(eq(notificationRoutes.tenantId, tenantId))
+    .orderBy(asc(notificationRoutes.category));
 }
 
 export async function getNotificationRoute(
   db: DbExecutor,
   category: string,
 ): Promise<NotificationRouteRow | null> {
-  return (await db.query.notificationRoutes.findFirst({ where: eq(notificationRoutes.category, category) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.notificationRoutes.findFirst({
+      where: and(eq(notificationRoutes.tenantId, tenantId), eq(notificationRoutes.category, category)),
+    })) ?? null
+  );
 }
 
 export async function upsertNotificationRoute(
   db: DbExecutor,
   input: { category: string; channelId: string | null; enabled: boolean; actorId: string },
 ): Promise<NotificationRouteRow> {
+  const tenantId = await requireTenantId(db);
   const now = new Date();
   const rows = await db
     .insert(notificationRoutes)
-    .values({ category: input.category, channelId: input.channelId, enabled: input.enabled, updatedBy: input.actorId })
+    .values({
+      tenantId,
+      category: input.category,
+      channelId: input.channelId,
+      enabled: input.enabled,
+      updatedBy: input.actorId,
+    })
     .onConflictDoUpdate({
-      target: notificationRoutes.category,
+      target: [notificationRoutes.tenantId, notificationRoutes.category],
       set: {
         channelId: input.channelId,
         enabled: input.enabled,
@@ -55,9 +73,10 @@ export async function upsertNotificationRoute(
 
 /** Removes the route so the category falls back to its legacy behaviour. */
 export async function deleteNotificationRoute(db: DbExecutor, category: string): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .delete(notificationRoutes)
-    .where(eq(notificationRoutes.category, category))
+    .where(and(eq(notificationRoutes.tenantId, tenantId), eq(notificationRoutes.category, category)))
     .returning({ category: notificationRoutes.category });
   return rows.length > 0;
 }
@@ -79,7 +98,8 @@ export async function listNotificationDeliveries(
   db: Database,
   filters: DeliveryFilters,
 ): Promise<{ items: NotificationDeliveryRow[]; total: number }> {
-  const conditions: SQL[] = [];
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [eq(notificationDeliveries.tenantId, tenantId)];
   if (filters.category) conditions.push(eq(notificationDeliveries.category, filters.category));
   if (filters.status) conditions.push(eq(notificationDeliveries.status, filters.status));
   if (filters.from) conditions.push(gte(notificationDeliveries.createdAt, filters.from));
@@ -104,7 +124,11 @@ export async function countDeliveriesByStatus(
   since: Date,
   category?: string,
 ): Promise<Record<string, number>> {
-  const conditions: SQL[] = [gte(notificationDeliveries.createdAt, since)];
+  const tenantId = await requireTenantId(db);
+  const conditions: SQL[] = [
+    eq(notificationDeliveries.tenantId, tenantId),
+    gte(notificationDeliveries.createdAt, since),
+  ];
   if (category) conditions.push(eq(notificationDeliveries.category, category));
   const rows = await db
     .select({ status: notificationDeliveries.status, value: count() })
@@ -128,14 +152,20 @@ export async function createSetupOperation(
     createdBy: string;
   },
 ): Promise<ChannelSetupOperationRow> {
-  const rows = await db.insert(channelSetupOperations).values(input).returning();
+  const tenantId = await requireTenantId(db);
+  const rows = await db.insert(channelSetupOperations).values({ ...input, tenantId }).returning();
   const row = rows[0];
   if (!row) throw new Error("createSetupOperation returned no row");
   return row;
 }
 
 export async function getSetupOperation(db: Database, id: string): Promise<ChannelSetupOperationRow | null> {
-  return (await db.query.channelSetupOperations.findFirst({ where: eq(channelSetupOperations.id, id) })) ?? null;
+  const tenantId = await requireTenantId(db);
+  return (
+    (await db.query.channelSetupOperations.findFirst({
+      where: and(eq(channelSetupOperations.id, id), eq(channelSetupOperations.tenantId, tenantId)),
+    })) ?? null
+  );
 }
 
 export async function listSetupOperations(
@@ -143,10 +173,11 @@ export async function listSetupOperations(
   guildId: string,
   limit = 10,
 ): Promise<ChannelSetupOperationRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(channelSetupOperations)
-    .where(eq(channelSetupOperations.guildId, guildId))
+    .where(and(eq(channelSetupOperations.tenantId, tenantId), eq(channelSetupOperations.guildId, guildId)))
     .orderBy(desc(channelSetupOperations.createdAt))
     .limit(limit);
 }
@@ -156,10 +187,11 @@ export async function updateSetupOperation(
   id: string,
   patch: Partial<typeof channelSetupOperations.$inferInsert>,
 ): Promise<ChannelSetupOperationRow | null> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .update(channelSetupOperations)
     .set({ ...patch, updatedAt: new Date() })
-    .where(eq(channelSetupOperations.id, id))
+    .where(and(eq(channelSetupOperations.id, id), eq(channelSetupOperations.tenantId, tenantId)))
     .returning();
   return rows[0] ?? null;
 }
@@ -173,12 +205,19 @@ export async function claimSetupOperation(
   db: Database,
   id: string,
 ): Promise<ChannelSetupOperationRow | null> {
+  const tenantId = await requireTenantId(db);
   const claimable: ChannelSetupStatus[] = ["confirmed", "partial", "failed", "completed"];
   try {
     const rows = await db
       .update(channelSetupOperations)
       .set({ status: "running", startedAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(channelSetupOperations.id, id), inArray(channelSetupOperations.status, claimable)))
+      .where(
+        and(
+          eq(channelSetupOperations.tenantId, tenantId),
+          eq(channelSetupOperations.id, id),
+          inArray(channelSetupOperations.status, claimable),
+        ),
+      )
       .returning();
     return rows[0] ?? null;
   } catch (error) {
@@ -193,10 +232,11 @@ export async function claimSetupOperation(
 /* -------------------------------------------------------------------------- */
 
 export async function listManagedChannels(db: Database, guildId: string): Promise<ManagedChannelRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select()
     .from(managedChannels)
-    .where(eq(managedChannels.guildId, guildId))
+    .where(and(eq(managedChannels.tenantId, tenantId), eq(managedChannels.guildId, guildId)))
     .orderBy(asc(managedChannels.name));
 }
 
@@ -205,9 +245,14 @@ export async function getManagedChannelByPurpose(
   guildId: string,
   purpose: string,
 ): Promise<ManagedChannelRow | null> {
+  const tenantId = await requireTenantId(db);
   return (
     (await db.query.managedChannels.findFirst({
-      where: and(eq(managedChannels.guildId, guildId), eq(managedChannels.purpose, purpose)),
+      where: and(
+        eq(managedChannels.tenantId, tenantId),
+        eq(managedChannels.guildId, guildId),
+        eq(managedChannels.purpose, purpose),
+      ),
     })) ?? null
   );
 }
@@ -217,9 +262,14 @@ export async function getManagedChannelByChannelId(
   guildId: string,
   channelId: string,
 ): Promise<ManagedChannelRow | null> {
+  const tenantId = await requireTenantId(db);
   return (
     (await db.query.managedChannels.findFirst({
-      where: and(eq(managedChannels.guildId, guildId), eq(managedChannels.channelId, channelId)),
+      where: and(
+        eq(managedChannels.tenantId, tenantId),
+        eq(managedChannels.guildId, guildId),
+        eq(managedChannels.channelId, channelId),
+      ),
     })) ?? null
   );
 }
@@ -238,11 +288,12 @@ export async function upsertManagedChannel(
     createdBy: string;
   },
 ): Promise<ManagedChannelRow> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .insert(managedChannels)
-    .values(input)
+    .values({ ...input, tenantId })
     .onConflictDoUpdate({
-      target: [managedChannels.guildId, managedChannels.channelId],
+      target: [managedChannels.tenantId, managedChannels.channelId],
       set: {
         parentChannelId: input.parentChannelId,
         kind: input.kind,
@@ -261,10 +312,17 @@ export async function upsertManagedChannel(
 
 /** True when the guild currently has a setup run in progress. */
 export async function hasRunningSetup(db: Database, guildId: string): Promise<boolean> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ value: count() })
     .from(channelSetupOperations)
-    .where(and(eq(channelSetupOperations.guildId, guildId), eq(channelSetupOperations.status, "running")));
+    .where(
+      and(
+        eq(channelSetupOperations.tenantId, tenantId),
+        eq(channelSetupOperations.guildId, guildId),
+        eq(channelSetupOperations.status, "running"),
+      ),
+    );
   return (rows[0]?.value ?? 0) > 0;
 }
 
@@ -283,9 +341,10 @@ export async function listStaleRunningOperations(db: Database, olderThan: Date):
 
 /** Raw count used by the health checks and tests. */
 export async function countManagedChannels(db: Database, guildId: string): Promise<number> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .select({ value: sql<number>`count(*)::int` })
     .from(managedChannels)
-    .where(eq(managedChannels.guildId, guildId));
+    .where(and(eq(managedChannels.tenantId, tenantId), eq(managedChannels.guildId, guildId)));
   return rows[0]?.value ?? 0;
 }

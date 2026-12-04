@@ -42,6 +42,11 @@ export const PERMISSIONS = [
   "system.manage",
   "administrators.manage",
   "owner.manage",
+  "subscription.view",
+  "subscription.manage",
+  "tenant.manage",
+  "platform.view",
+  "platform.manage",
 ] as const;
 
 export type Permission = (typeof PERMISSIONS)[number];
@@ -85,9 +90,138 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
   "backups.manage": "Create and verify backups",
   "system.view": "View system health",
   "system.manage": "Manage system (modules, maintenance mode)",
-  "administrators.manage": "Manage administrators",
+  "administrators.manage": "Manage tenant administrators",
   "owner.manage": "Owner-only settings",
+  "subscription.view": "View subscription and plan",
+  "subscription.manage": "Manage subscription and billing",
+  "tenant.manage": "Manage tenant settings, export and deletion",
+  "platform.view": "View platform administration",
+  "platform.manage": "Manage the platform",
 };
+
+/* -------------------------------------------------------------------------- */
+/* Tenant roles                                                                */
+/* -------------------------------------------------------------------------- */
+
+/** Dashboard roles inside one Discord guild (tenant). */
+export type TenantRole = "TENANT_OWNER" | "TENANT_ADMIN" | "TENANT_MODERATOR" | "TENANT_VIEWER";
+
+export const TENANT_ROLES: readonly TenantRole[] = [
+  "TENANT_OWNER",
+  "TENANT_ADMIN",
+  "TENANT_MODERATOR",
+  "TENANT_VIEWER",
+] as const;
+
+const TENANT_OWNER_PERMISSIONS: Permission[] = PERMISSIONS.filter(
+  (permission) =>
+    permission !== "owner.manage" &&
+    permission !== "platform.view" &&
+    permission !== "platform.manage" &&
+    permission !== "system.manage" &&
+    permission !== "backups.manage",
+);
+
+const TENANT_ADMIN_PERMISSIONS: Permission[] = TENANT_OWNER_PERMISSIONS.filter(
+  (permission) =>
+    permission !== "administrators.manage" &&
+    permission !== "subscription.manage" &&
+    permission !== "tenant.manage",
+);
+
+const TENANT_MODERATOR_PERMISSIONS: Permission[] = [
+  "dashboard.view",
+  "security.view",
+  "security.lockdown",
+  "security.quarantine",
+  "verification.view",
+  "raid.view",
+  "raid.manage",
+  "members.view",
+  "members.manage",
+  "moderation.view",
+  "moderation.warn",
+  "moderation.timeout",
+  "moderation.kick",
+  "moderation.ban",
+  "moderation.manage_cases",
+  "moderation.manage_appeals",
+  "minecraft.view",
+  "tickets.view",
+  "tickets.manage",
+  "community.view",
+  "analytics.view",
+];
+
+const TENANT_VIEWER_PERMISSIONS: Permission[] = [
+  "dashboard.view",
+  "security.view",
+  "verification.view",
+  "raid.view",
+  "members.view",
+  "moderation.view",
+  "minecraft.view",
+  "tickets.view",
+  "community.view",
+  "analytics.view",
+  "subscription.view",
+];
+
+/** Tenant role → permissions. Code, reviewed; never editable from the UI. */
+export const TENANT_ROLE_PERMISSIONS: Record<TenantRole, readonly Permission[]> = {
+  TENANT_OWNER: TENANT_OWNER_PERMISSIONS,
+  TENANT_ADMIN: TENANT_ADMIN_PERMISSIONS,
+  TENANT_MODERATOR: TENANT_MODERATOR_PERMISSIONS,
+  TENANT_VIEWER: TENANT_VIEWER_PERMISSIONS,
+};
+
+export const TENANT_ROLE_METADATA: Record<TenantRole, RoleMetadata> = {
+  TENANT_OWNER: {
+    name: "Tenant Owner",
+    description: "Full control of this Discord server's Guardian configuration, administrators and billing.",
+    rank: 4,
+  },
+  TENANT_ADMIN: {
+    name: "Tenant Administrator",
+    description: "Manages server settings, moderation and community features. No billing or administrator management.",
+    rank: 3,
+  },
+  TENANT_MODERATOR: {
+    name: "Tenant Moderator",
+    description: "Moderation, verification, tickets and read-only access to the rest.",
+    rank: 2,
+  },
+  TENANT_VIEWER: {
+    name: "Tenant Viewer",
+    description: "Read-only access to the dashboard of this server.",
+    rank: 1,
+  },
+};
+
+/** Roles a tenant owner may grant. TENANT_OWNER is granted by Discord ownership only. */
+export const ASSIGNABLE_TENANT_ROLES: readonly TenantRole[] = [
+  "TENANT_ADMIN",
+  "TENANT_MODERATOR",
+  "TENANT_VIEWER",
+];
+
+export function tenantRoleRank(role: TenantRole): number {
+  return TENANT_ROLE_METADATA[role].rank;
+}
+
+const LEGACY_TO_TENANT_ROLE: Record<AppRole, TenantRole | null> = {
+  OWNER: null,
+  ADMINISTRATOR: "TENANT_ADMIN",
+  HEAD_MODERATOR: "TENANT_MODERATOR",
+  MODERATOR: "TENANT_MODERATOR",
+  SUPPORT: "TENANT_VIEWER",
+  MEMBER: null,
+};
+
+/** Maps a legacy application role to the tenant role it becomes after migration. */
+export function tenantRoleForLegacyRole(role: AppRole): TenantRole | null {
+  return LEGACY_TO_TENANT_ROLE[role];
+}
 
 const ADMINISTRATOR_PERMISSIONS: Permission[] = PERMISSIONS.filter(
   (permission) => permission !== "owner.manage" && permission !== "administrators.manage" && permission !== "system.manage",

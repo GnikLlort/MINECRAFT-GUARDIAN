@@ -12,12 +12,16 @@ import {
   listDueAnnouncements,
   listDuePolls,
   listDuePunishments,
+  listActiveTenants,
   listDueServers,
   listDueTemporaryRoles,
+  getServerTenantScope,
   listExpiredQuarantines,
   pruneExpiredOAuthStates,
   pruneExpiredSessions,
   releaseQuarantine as releaseQuarantineRow,
+  runWithPlatformScope,
+  runWithTenant,
   updateAnnouncement,
   updateMemberVerification,
   writeAuditLog,
@@ -61,6 +65,27 @@ function currentTime(deps: JobDependencies): Date {
   return deps.now?.() ?? new Date();
 }
 
+/**
+ * Runs `fn` once per active tenant, in that tenant's scope. One tenant that
+ * throws never blocks the others; failures are logged and counted.
+ */
+async function forEachTenant(
+  deps: JobDependencies,
+  fn: (tenant: { id: string; guildId: string }) => Promise<void>,
+): Promise<{ tenants: number; failed: number }> {
+  const tenants = await listActiveTenants(deps.db);
+  let failed = 0;
+  for (const tenant of tenants) {
+    try {
+      await runWithTenant({ tenantId: tenant.id, guildId: tenant.guildId }, () => fn(tenant));
+    } catch (error) {
+      failed += 1;
+      deps.logger.error({ err: error, tenantId: tenant.id }, "tenant job failed");
+    }
+  }
+  return { tenants: tenants.length, failed };
+}
+
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -86,31 +111,52 @@ async function tolerateMissing(action: () => Promise<void>): Promise<boolean> {
 
 export async function dispatchMinecraftChecks(deps: JobDependencies): Promise<Record<string, unknown>> {
   const now = currentTime(deps);
-  const servers = await listDueServers(deps.db, now);
+  let servers = 0;
   let queued = 0;
-  for (const server of servers) {
-    if (!isDue(server, now)) continue;
-    // The singleton key stops a second dispatcher from queueing the same
-    // server again while its previous check is still within the window.
-    const id = await deps.enqueue(
-      QUEUE.minecraftCheck,
-      { serverId: server.id },
-      { singletonKey: server.id, singletonSeconds: server.pollingIntervalSeconds },
-    );
-    if (id) queued += 1;
-  }
-  // Maintenance notices do not depend on a server being due for a check.
-  const maintenance = await deps.monitor.announceMaintenance(now);
-  return { servers: servers.length, queued, maintenance };
+  let maintenance = { started: 0, ended: 0, skipped: 0 };
+  const outcome = await forEachTenant(deps, async (tenant) => {
+    const due = await listDueServers(deps.db, now);
+    servers += due.length;
+    for (const server of due) {
+      if (!isDue(server, now)) continue;
+      // The singleton key stops a second dispatcher from queueing the same
+      // server again while its previous check is still within the window.
+      const id = await deps.enqueue(
+        QUEUE.minecraftCheck,
+        { serverId: server.id, tenantId: tenant.id, guildId: tenant.guildId },
+        { singletonKey: server.id, singletonSeconds: server.pollingIntervalSeconds },
+      );
+      if (id) queued += 1;
+    }
+    // Maintenance notices do not depend on a server being due for a check.
+    const announced = await deps.monitor.announceMaintenance(now);
+    maintenance = {
+      started: maintenance.started + announced.started,
+      ended: maintenance.ended + announced.ended,
+      skipped: maintenance.skipped + announced.skipped,
+    };
+  });
+  return outcome.tenants === 1 && outcome.failed === 0
+    ? { servers, queued, maintenance }
+    : { servers, queued, maintenance, tenants: outcome.tenants, failed: outcome.failed };
 }
 
 export async function runMinecraftCheck(
   deps: JobDependencies,
   payload: MinecraftCheckPayload,
 ): Promise<Record<string, unknown>> {
-  const outcome = await deps.monitor.checkServer(payload.serverId);
-  if (!outcome) return { serverId: payload.serverId, skipped: true };
-  return { serverId: payload.serverId, status: outcome.status, transition: outcome.transition };
+  // Jobs queued before the multi-tenant upgrade carry only the server id; the
+  // owning tenant is then resolved from the row itself.
+  const scope =
+    payload.tenantId && payload.guildId
+      ? { tenantId: payload.tenantId, guildId: payload.guildId }
+      : await getServerTenantScope(deps.db, payload.serverId);
+  if (!scope) return { serverId: payload.serverId, skipped: true };
+  return runWithTenant(scope, async () => {
+    const outcome = await deps.monitor.checkServer(payload.serverId);
+    if (!outcome) return { serverId: payload.serverId, skipped: true };
+    return { serverId: payload.serverId, status: outcome.status, transition: outcome.transition };
+  });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -325,13 +371,19 @@ export const RETENTION = {
   minecraftChecksDays: 90,
 } as const;
 
-export async function pruneData(deps: JobDependencies): Promise<Record<string, unknown>> {
-  const now = currentTime(deps);
-  // Security retention is configurable from the dashboard.
-  const retention = await deps.verification.configService.get("retention");
-  const results = {
+/** Global retention: sessions and OAuth states are not tenant-owned. */
+export async function pruneGlobalData(deps: JobDependencies): Promise<Record<string, unknown>> {
+  return runWithPlatformScope(async () => ({
     sessions: await pruneExpiredSessions(deps.db),
     oauthStates: await pruneExpiredOAuthStates(deps.db),
+  }));
+}
+
+export async function pruneData(deps: JobDependencies): Promise<Record<string, unknown>> {
+  const now = currentTime(deps);
+  // Security retention is configurable per tenant from the dashboard.
+  const retention = await deps.verification.configService.get("retention");
+  const results = {
     notifications: await pruneNotificationDeliveries(
       deps.db,
       new Date(now.getTime() - RETENTION.notificationsDays * DAY_MS),
@@ -446,6 +498,17 @@ export type JobRunner = (queue: QueueName, payload: unknown) => Promise<Record<s
 
 /** Validates the payload of every job and runs the matching handler. */
 export function createJobRunner(deps: JobDependencies): JobRunner {
+  const fanOut = async (fn: (deps: JobDependencies) => Promise<Record<string, unknown>>) => {
+    const totals: Record<string, unknown>[] = [];
+    const outcome = await forEachTenant(deps, async () => {
+      totals.push(await fn(deps));
+    });
+    // Keep the historical single-tenant result shape; aggregate only when the
+    // deployment really has several tenants.
+    if (outcome.tenants === 1 && outcome.failed === 0) return totals[0] ?? {};
+    return { tenants: outcome.tenants, failed: outcome.failed, results: totals };
+  };
+
   return async (queue, payload) => {
     switch (queue) {
       case QUEUE.minecraftDispatch:
@@ -455,24 +518,28 @@ export function createJobRunner(deps: JobDependencies): JobRunner {
         return runMinecraftCheck(deps, PAYLOADS[queue].parse(payload));
       case QUEUE.moderationExpire:
         PAYLOADS[queue].parse(payload);
-        return expirePunishments(deps);
+        return fanOut(expirePunishments);
       case QUEUE.securityExpire:
         PAYLOADS[queue].parse(payload);
-        return expireSecurity(deps);
+        return fanOut(expireSecurity);
       case QUEUE.notificationsRetry:
         PAYLOADS[queue].parse(payload);
-        return retryNotifications(deps);
+        return fanOut(retryNotifications);
       case QUEUE.communityExpire:
         PAYLOADS[queue].parse(payload);
-        return expireCommunity(deps);
-      case QUEUE.maintenancePrune:
+        return fanOut(expireCommunity);
+      case QUEUE.maintenancePrune: {
         PAYLOADS[queue].parse(payload);
-        return pruneData(deps);
+        const global = await pruneGlobalData(deps);
+        const tenants = await fanOut(pruneData);
+        if (!("tenants" in tenants)) return { ...global, ...(tenants as Record<string, unknown>) };
+        return { global, tenants };
+      }
       case QUEUE.backupCreate:
-        return createBackupJob(deps, PAYLOADS[queue].parse(payload));
+        return runWithPlatformScope(() => createBackupJob(deps, PAYLOADS[queue].parse(payload)));
       case QUEUE.backupPrune:
         PAYLOADS[queue].parse(payload);
-        return pruneBackupsJob(deps);
+        return runWithPlatformScope(() => pruneBackupsJob(deps));
       default: {
         const unknown: never = queue;
         throw new Error(`Unknown queue: ${String(unknown)}`);

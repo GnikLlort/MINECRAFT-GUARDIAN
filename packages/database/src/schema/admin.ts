@@ -10,6 +10,7 @@ import {
   timestamp,
   uuid,
 } from "drizzle-orm/pg-core";
+import { optionalTenantRef, unlinkedTenantRef } from "./tenant.js";
 
 /* -------------------------------------------------------------------------- */
 /* Enums                                                                       */
@@ -46,6 +47,8 @@ export const auditLogs = pgTable(
   "audit_logs",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    /** NULL means a platform-level event; never written for tenant actions. */
+    tenantId: unlinkedTenantRef(),
     actorId: text("actor_id").notNull(),
     actorType: auditActorTypeEnum("actor_type").notNull(),
     action: text("action").notNull(),
@@ -59,6 +62,7 @@ export const auditLogs = pgTable(
   },
   (table) => [
     index("audit_logs_created_idx").on(table.createdAt),
+    index("audit_logs_tenant_idx").on(table.tenantId, table.createdAt),
     index("audit_logs_actor_idx").on(table.actorId, table.createdAt),
     index("audit_logs_action_idx").on(table.action, table.createdAt),
     index("audit_logs_target_idx").on(table.targetType, table.targetId),
@@ -72,6 +76,7 @@ export const auditLogs = pgTable(
 /** Mirror of the pg-boss schedules so the dashboard can show job status. */
 export const scheduledJobs = pgTable("scheduled_jobs", {
   id: uuid("id").defaultRandom().primaryKey(),
+  tenantId: optionalTenantRef(),
   queue: text("queue").notNull(),
   jobKey: text("job_key").notNull().unique(),
   cron: text("cron").notNull(),
@@ -125,6 +130,7 @@ export const notificationDeliveries = pgTable(
   "notification_deliveries",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: optionalTenantRef(),
     dedupeKey: text("dedupe_key").notNull().unique(),
     kind: text("kind").notNull(),
     /** Catalog category the notification was routed for; null on legacy rows. */
@@ -152,6 +158,7 @@ export const notificationDeliveries = pgTable(
   },
   (table) => [
     index("notification_deliveries_status_idx").on(table.status, table.createdAt),
+    index("notification_deliveries_tenant_idx").on(table.tenantId, table.status, table.createdAt),
     index("notification_deliveries_due_idx").on(table.status, table.nextAttemptAt),
     index("notification_deliveries_category_idx").on(table.category, table.createdAt),
   ],
@@ -164,6 +171,7 @@ export const destructiveActionApprovals = pgTable(
   "destructive_action_approvals",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: optionalTenantRef(),
     action: text("action").notNull(),
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
     requestedBy: text("requested_by").notNull(),

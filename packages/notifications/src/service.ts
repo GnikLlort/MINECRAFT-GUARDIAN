@@ -3,6 +3,7 @@ import {
   countDeliveriesByStatus,
   listNotificationDeliveries,
   notificationDeliveries,
+  requireTenantId,
   type Database,
   type DbExecutor,
   type DeliveryFilters,
@@ -143,9 +144,11 @@ export class NotificationService implements NotificationDispatcher {
    * the same transaction as the event it describes.
    */
   async reserve(request: NotificationRequest, executor: DbExecutor = this.db): Promise<{ id: string | null; deduplicated: boolean }> {
+    const tenantId = await requireTenantId(executor);
     const rows = await executor
       .insert(notificationDeliveries)
       .values({
+        tenantId,
         dedupeKey: request.dedupeKey,
         kind: request.kind,
         category: request.category ?? null,
@@ -173,9 +176,11 @@ export class NotificationService implements NotificationDispatcher {
     reason: string,
     executor: DbExecutor = this.db,
   ): Promise<string | null> {
+    const tenantId = await requireTenantId(executor);
     const rows = await executor
       .insert(notificationDeliveries)
       .values({
+        tenantId,
         dedupeKey: request.dedupeKey,
         kind: request.kind,
         category: request.category ?? null,

@@ -8,6 +8,7 @@ export interface CreateSessionInput {
   tokenHash: string;
   userId: string;
   discordId: string;
+  tenantId?: string | null;
   csrfToken: string;
   ipAddress?: string | null;
   userAgent?: string | null;
@@ -21,6 +22,7 @@ export async function createSession(db: DbExecutor, input: CreateSessionInput): 
       tokenHash: input.tokenHash,
       userId: input.userId,
       discordId: input.discordId,
+      tenantId: input.tenantId ?? null,
       csrfToken: input.csrfToken,
       ipAddress: input.ipAddress ?? null,
       userAgent: input.userAgent ?? null,
@@ -54,6 +56,23 @@ export async function findActiveSessionByTokenHash(
     )
     .returning();
   return rows[0] ?? null;
+}
+
+/**
+ * Records the tenant a session has selected. The value is only a hint: every
+ * request re-validates the membership before using it.
+ */
+export async function setSessionTenant(
+  db: DbExecutor,
+  sessionId: string,
+  tenantId: string | null,
+): Promise<boolean> {
+  const rows = await db
+    .update(dashboardSessions)
+    .set({ tenantId, lastActiveAt: new Date() })
+    .where(and(eq(dashboardSessions.id, sessionId), isNull(dashboardSessions.revokedAt)))
+    .returning({ id: dashboardSessions.id });
+  return rows.length > 0;
 }
 
 export async function revokeSession(db: DbExecutor, sessionId: string, reason: string): Promise<boolean> {

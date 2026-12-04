@@ -1,4 +1,5 @@
 import {
+  currentGuildId,
   addTicketEvent,
   addTicketMessage,
   createTicket,
@@ -69,7 +70,7 @@ export class TicketService {
     }
 
     const ticket = await createTicket(db, {
-      guildId: this.options.guildId,
+      guildId: currentGuildId() ?? this.options.guildId,
       type: input.type,
       ownerDiscordId: input.ownerId,
       subject,
@@ -151,7 +152,7 @@ export class TicketService {
         reason: "Guardian ticket",
         // Hidden from everyone, visible to the owner and to the staff roles.
         permissionOverwrites: [
-          { id: this.options.guildId, type: "role", allow: [], deny: ["ViewChannel"] },
+          { id: currentGuildId() ?? this.options.guildId, type: "role", allow: [], deny: ["ViewChannel"] },
           { id: ownerId, type: "member", allow: OWNER_OPEN, deny: [] },
           ...config.tickets.staffRoleIds.map((roleId) => ({ id: roleId, type: "role" as const, allow: STAFF_OPEN, deny: [] })),
         ],

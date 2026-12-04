@@ -1,10 +1,10 @@
 import {
+  currentGuildId,
   listAutomodRules,
   writeAuditLog,
   type AutomodRuleRow,
   type Database,
 } from "@guardian/database";
-import { isOwner } from "@guardian/permissions";
 import type { DiscordGateway, Logger } from "@guardian/shared";
 import type { ModerationService } from "./service.js";
 
@@ -70,7 +70,8 @@ export class AutomodService {
     private readonly discord: DiscordGateway,
     private readonly moderation: ModerationService,
     private readonly logger: Logger,
-    private readonly ownerDiscordId: string,
+    /** True when the account owns the active tenant. */
+    private readonly isOwner: (discordId: string) => Promise<boolean>,
     private readonly guildId: string,
     private readonly staffCheck: (discordId: string) => Promise<boolean>,
     /** Discord user ID of the bot; automated cases are attributed to it. */
@@ -80,7 +81,7 @@ export class AutomodService {
   async handleMessage(message: AutomodMessage, violations: MessageViolation[]): Promise<AutomodOutcome> {
     const none: AutomodOutcome = { ruleType: null, action: null, caseNumber: null, deleted: false };
     if (violations.length === 0) return none;
-    if (isOwner(message.authorId, this.ownerDiscordId)) return none;
+    if (await this.isOwner(message.authorId)) return none;
 
     const config = await this.moderation.getConfig();
     if (!config.automod.enabled) return none;
@@ -88,7 +89,7 @@ export class AutomodService {
     if (message.roleIds.some((roleId) => config.automod.exemptRoleIds.includes(roleId))) return none;
     if (await this.staffCheck(message.authorId)) return none;
 
-    const rules = await listAutomodRules(this.db, this.guildId, true);
+    const rules = await listAutomodRules(this.db, currentGuildId() ?? this.guildId, true);
     const matched = new Map<AutomodRuleRow["type"], AutomodRuleRow>();
     for (const violation of violations) {
       const candidates = VIOLATION_TO_RULE_TYPES[violation.code] ?? [];
@@ -98,7 +99,9 @@ export class AutomodService {
     }
     if (matched.size === 0) return none;
 
-    const rule = [...matched.values()].sort((a, b) => ACTION_SEVERITY[b.action] - ACTION_SEVERITY[a.action])[0];
+    const rule = [...matched.values()].sort(
+      (a, b) => ACTION_SEVERITY[b.action] - ACTION_SEVERITY[a.action],
+    )[0];
     if (!rule) return none;
 
     const evidence = {
@@ -107,15 +110,23 @@ export class AutomodService {
       messageExcerpt: message.content.slice(0, config.evidenceMaxLength),
       automodRuleId: rule.id,
     };
-    const reason = `Automod (${rule.name}): ${violations.map((violation) => violation.label).join(", ")}`.slice(0, 500);
+    const reason =
+      `Automod (${rule.name}): ${violations.map((violation) => violation.label).join(", ")}`.slice(0, 500);
 
     let deleted = false;
     if (config.automod.deleteMessages && rule.action !== "log_only") {
       try {
-        await this.discord.deleteChannelMessage(message.channelId, message.messageId, `Guardian automod: ${rule.name}`.slice(0, 512));
+        await this.discord.deleteChannelMessage(
+          message.channelId,
+          message.messageId,
+          `Guardian automod: ${rule.name}`.slice(0, 512),
+        );
         deleted = true;
       } catch (error) {
-        this.logger.warn({ err: error, messageId: message.messageId }, "automod could not delete the message");
+        this.logger.warn(
+          { err: error, messageId: message.messageId },
+          "automod could not delete the message",
+        );
       }
     }
 
@@ -168,7 +179,13 @@ export class AutomodService {
         targetType: "user",
         targetId: message.authorId,
         result: caseNumber === null && rule.action !== "log_only" ? "failure" : "success",
-        metadata: { ruleId: rule.id, ruleType: rule.type, action: rule.action, channelId: message.channelId, violations: violations.map((violation) => violation.code) },
+        metadata: {
+          ruleId: rule.id,
+          ruleType: rule.type,
+          action: rule.action,
+          channelId: message.channelId,
+          violations: violations.map((violation) => violation.code),
+        },
       });
     }
 

@@ -116,7 +116,7 @@ const INVALID_FORM_BODY = 50035;
 
 export interface DiscordRestGatewayOptions {
   token: string;
-  guildId: string;
+  guildId: string | (() => string);
   logger?: Logger;
   /** Maximum automatic retries for rate-limited or transient failures. */
   retries?: number;
@@ -252,8 +252,16 @@ function isRateLimitError(error: unknown): error is Error & { timeToReset: numbe
  */
 export class DiscordRestGateway implements DiscordGateway {
   private readonly rest: REST;
-  private readonly guildId: string;
+  private readonly guildIdSource: string | (() => string);
   private readonly logger: Logger | undefined;
+
+  /**
+   * The guild this call targets. A function lets one gateway serve every
+   * tenant: it reads the guild from the active tenant scope at call time.
+   */
+  private get guildId(): string {
+    return typeof this.guildIdSource === "function" ? this.guildIdSource() : this.guildIdSource;
+  }
 
   constructor(options: DiscordRestGatewayOptions) {
     const restOptions: Partial<RESTOptions> = {
@@ -262,7 +270,7 @@ export class DiscordRestGateway implements DiscordGateway {
       timeout: options.timeoutMs ?? 15_000,
     };
     this.rest = new REST(restOptions).setToken(options.token);
-    this.guildId = options.guildId;
+    this.guildIdSource = options.guildId;
     this.logger = options.logger;
     this.rest.on("rateLimited", (info) => {
       this.logger?.warn(

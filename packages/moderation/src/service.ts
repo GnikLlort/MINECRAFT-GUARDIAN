@@ -1,4 +1,5 @@
 import {
+  currentGuildId,
   createAppeal,
   createCase,
   createEvidence,
@@ -26,7 +27,7 @@ import {
   type WarningRow,
 } from "@guardian/database";
 import { EMBED_COLORS, buildEmbed, type NotificationDispatcher } from "@guardian/notifications";
-import { AuthorizationService, isOwner } from "@guardian/permissions";
+import { AuthorizationService } from "@guardian/permissions";
 import {
   ConflictError,
   DAY_MS,
@@ -129,14 +130,23 @@ export class ModerationService {
   constructor(private readonly options: ModerationServiceOptions) {}
 
   async getConfig(): Promise<ModerationConfig> {
-    return this.options.settings.get(this.settingsKey, ModerationConfigSchema, ModerationConfigSchema.parse(undefined));
+    return this.options.settings.get(
+      this.settingsKey,
+      ModerationConfigSchema,
+      ModerationConfigSchema.parse(undefined),
+    );
   }
 
   async updateConfig(value: unknown, actorId: string): Promise<ModerationConfig> {
     const parsed = ModerationConfigSchema.safeParse(value);
     if (!parsed.success) throw new ValidationError("Invalid moderation configuration", parsed.error.issues);
     const before = await this.getConfig();
-    const after = await this.options.settings.set(this.settingsKey, parsed.data, ModerationConfigSchema, actorId);
+    const after = await this.options.settings.set(
+      this.settingsKey,
+      parsed.data,
+      ModerationConfigSchema,
+      actorId,
+    );
     await writeAuditLog(this.options.db, {
       actorId,
       actorType: "discord_user",
@@ -144,20 +154,30 @@ export class ModerationService {
       targetType: "settings",
       targetId: this.settingsKey,
       result: "success",
-      metadata: { changedKeys: Object.keys(after).filter((key) => JSON.stringify(after[key as keyof ModerationConfig]) !== JSON.stringify(before[key as keyof ModerationConfig])) },
+      metadata: {
+        changedKeys: Object.keys(after).filter(
+          (key) =>
+            JSON.stringify(after[key as keyof ModerationConfig]) !==
+            JSON.stringify(before[key as keyof ModerationConfig]),
+        ),
+      },
     });
     return after;
   }
 
-  /** Owner protection. Applies to automated actions as well. */
-  private assertTargetAllowed(targetId: string, action: string): void {
-    if (isOwner(targetId, this.options.ownerDiscordId)) {
-      throw new ForbiddenError(`The application owner cannot be ${action}`);
+  /**
+   * Owner protection, scoped to the tenant: the owner of this server cannot
+   * be moderated. It applies to automated actions as well. The platform owner
+   * of a different deployment has no immunity here.
+   */
+  private async assertTargetAllowed(targetId: string, action: string): Promise<void> {
+    if (await this.options.authz.isTenantOwner(targetId)) {
+      throw new ForbiddenError(`The owner of this server cannot be ${action}`);
     }
   }
 
   private async assertMayModerate(actorId: string, targetId: string, action: string): Promise<void> {
-    this.assertTargetAllowed(targetId, action);
+    await this.assertTargetAllowed(targetId, action);
     if (actorId === targetId) throw new ForbiddenError("You cannot moderate your own account");
     await this.options.authz.assertCanManageTarget(actorId, targetId);
   }
@@ -174,7 +194,12 @@ export class ModerationService {
     }
   }
 
-  private async logToModChannel(moderationCase: ModerationCaseRow, extra?: string, category?: string, dedupeKey?: string): Promise<void> {
+  private async logToModChannel(
+    moderationCase: ModerationCaseRow,
+    extra?: string,
+    category?: string,
+    dedupeKey?: string,
+  ): Promise<void> {
     const config = await this.getConfig();
     await this.options.dispatcher
       .dispatch({
@@ -192,7 +217,13 @@ export class ModerationService {
               color: EMBED_COLORS.warning,
               fields: [
                 { name: "Member", value: `<@${moderationCase.targetDiscordId}>`, inline: true },
-                { name: "Moderator", value: moderationCase.moderatorDiscordId.startsWith("system:") ? moderationCase.moderatorDiscordId : `<@${moderationCase.moderatorDiscordId}>`, inline: true },
+                {
+                  name: "Moderator",
+                  value: moderationCase.moderatorDiscordId.startsWith("system:")
+                    ? moderationCase.moderatorDiscordId
+                    : `<@${moderationCase.moderatorDiscordId}>`,
+                  inline: true,
+                },
                 { name: "Reason", value: moderationCase.reason },
                 ...(extra ? [{ name: "Details", value: extra }] : []),
               ],
@@ -200,27 +231,33 @@ export class ModerationService {
           ],
         },
       })
-      .catch((error: unknown) => this.options.logger.error({ err: error, caseId: moderationCase.id }, "mod log delivery failed"));
+      .catch((error: unknown) =>
+        this.options.logger.error({ err: error, caseId: moderationCase.id }, "mod log delivery failed"),
+      );
   }
 
   /* ------------------------------- warnings -------------------------------- */
 
-  async warn(input: WarnInput): Promise<{ moderationCase: ModerationCaseRow; warning: WarningRow; activePoints: number }> {
+  async warn(
+    input: WarnInput,
+  ): Promise<{ moderationCase: ModerationCaseRow; warning: WarningRow; activePoints: number }> {
     const { db } = this.options;
     const source = input.source ?? "manual";
     if (source === "manual") await this.assertMayModerate(input.moderatorId, input.targetId, "warned");
-    else this.assertTargetAllowed(input.targetId, "warned");
+    else await this.assertTargetAllowed(input.targetId, "warned");
 
     const reason = cleanReason(input.reason);
     const severity = input.severity ?? "minor";
     const points = input.points ?? SEVERITY_POINTS[severity];
-    if (!Number.isInteger(points) || points < 0 || points > 100) throw new ValidationError("Points must be an integer between 0 and 100");
+    if (!Number.isInteger(points) || points < 0 || points > 100)
+      throw new ValidationError("Points must be an integer between 0 and 100");
     const config = await this.getConfig();
-    const expiresAt = config.warningExpiryDays > 0 ? new Date(Date.now() + config.warningExpiryDays * DAY_MS) : null;
+    const expiresAt =
+      config.warningExpiryDays > 0 ? new Date(Date.now() + config.warningExpiryDays * DAY_MS) : null;
 
     const result = await db.transaction(async (tx) => {
       const moderationCase = await createCase(tx, {
-        guildId: this.options.guildId,
+        guildId: currentGuildId() ?? this.options.guildId,
         targetDiscordId: input.targetId,
         moderatorDiscordId: input.moderatorId,
         action: "warn",
@@ -267,7 +304,12 @@ export class ModerationService {
     return result;
   }
 
-  async removeWarning(input: { warningId: string; actorId: string; reason: string; ipAddress?: string | null }): Promise<WarningRow> {
+  async removeWarning(input: {
+    warningId: string;
+    actorId: string;
+    reason: string;
+    ipAddress?: string | null;
+  }): Promise<WarningRow> {
     const { db } = this.options;
     const reason = cleanReason(input.reason);
     const warning = await removeWarning(db, input.warningId, { removedBy: input.actorId, reason });
@@ -291,10 +333,14 @@ export class ModerationService {
     const { db, discord } = this.options;
     const source = input.source ?? "manual";
     if (source === "manual") await this.assertMayModerate(input.moderatorId, input.targetId, "timed out");
-    else this.assertTargetAllowed(input.targetId, "timed out");
+    else await this.assertTargetAllowed(input.targetId, "timed out");
 
     const reason = cleanReason(input.reason);
-    if (!Number.isInteger(input.durationSeconds) || input.durationSeconds < 60 || input.durationSeconds > MAX_TIMEOUT_SECONDS) {
+    if (
+      !Number.isInteger(input.durationSeconds) ||
+      input.durationSeconds < 60 ||
+      input.durationSeconds > MAX_TIMEOUT_SECONDS
+    ) {
       throw new ValidationError("Timeout duration must be between 60 seconds and 28 days");
     }
     const until = new Date(Date.now() + input.durationSeconds * SECOND_MS);
@@ -303,7 +349,7 @@ export class ModerationService {
     try {
       const moderationCase = await db.transaction(async (tx) => {
         const created = await createCase(tx, {
-          guildId: this.options.guildId,
+          guildId: currentGuildId() ?? this.options.guildId,
           targetDiscordId: input.targetId,
           moderatorDiscordId: input.moderatorId,
           action: "timeout",
@@ -313,7 +359,12 @@ export class ModerationService {
           source,
           evidence: input.evidence ?? {},
         });
-        await createPunishment(tx, { caseId: created.id, targetDiscordId: input.targetId, type: "timeout", expiresAt: until });
+        await createPunishment(tx, {
+          caseId: created.id,
+          targetDiscordId: input.targetId,
+          type: "timeout",
+          expiresAt: until,
+        });
         await writeAuditLog(tx, {
           actorId: input.auditActorId ?? input.moderatorId,
           actorType: this.actorType(input.auditActorId ?? input.moderatorId),
@@ -321,17 +372,27 @@ export class ModerationService {
           targetType: "user",
           targetId: input.targetId,
           result: "success",
-          metadata: { caseNumber: created.caseNumber, durationSeconds: input.durationSeconds, until: until.toISOString(), source },
+          metadata: {
+            caseNumber: created.caseNumber,
+            durationSeconds: input.durationSeconds,
+            until: until.toISOString(),
+            source,
+          },
           ipAddress: input.ipAddress ?? null,
         });
         return created;
       });
-      await this.afterPunishment(moderationCase, `Duration: ${Math.round(input.durationSeconds / 60)} minutes`);
+      await this.afterPunishment(
+        moderationCase,
+        `Duration: ${Math.round(input.durationSeconds / 60)} minutes`,
+      );
       return moderationCase;
     } catch (error) {
       // Undo the Discord-side action so the member is not left timed out
       // without a case.
-      await discord.clearTimeout(input.targetId, "Guardian: timeout could not be recorded").catch(() => undefined);
+      await discord
+        .clearTimeout(input.targetId, "Guardian: timeout could not be recorded")
+        .catch(() => undefined);
       throw error;
     }
   }
@@ -345,7 +406,7 @@ export class ModerationService {
       const active = await getActivePunishment(tx, input.targetId, "timeout");
       if (active) await endPunishment(tx, active.id, { status: "revoked", endReason: reason });
       const created = await createCase(tx, {
-        guildId: this.options.guildId,
+        guildId: currentGuildId() ?? this.options.guildId,
         targetDiscordId: input.targetId,
         moderatorDiscordId: input.moderatorId,
         action: "untimeout",
@@ -374,7 +435,7 @@ export class ModerationService {
     await discord.kickMember(input.targetId, `Guardian: ${reason}`.slice(0, 512));
     const moderationCase = await db.transaction(async (tx) => {
       const created = await createCase(tx, {
-        guildId: this.options.guildId,
+        guildId: currentGuildId() ?? this.options.guildId,
         targetDiscordId: input.targetId,
         moderatorDiscordId: input.moderatorId,
         action: "kick",
@@ -409,7 +470,7 @@ export class ModerationService {
     await discord.banMember(input.targetId, `Guardian: ${reason}`.slice(0, 512), deleteSeconds);
     const moderationCase = await db.transaction(async (tx) => {
       const created = await createCase(tx, {
-        guildId: this.options.guildId,
+        guildId: currentGuildId() ?? this.options.guildId,
         targetDiscordId: input.targetId,
         moderatorDiscordId: input.moderatorId,
         action: "ban",
@@ -445,7 +506,7 @@ export class ModerationService {
     const moderationCase = await db.transaction(async (tx) => {
       await endPunishment(tx, active.id, { status: "revoked", endReason: reason });
       const created = await createCase(tx, {
-        guildId: this.options.guildId,
+        guildId: currentGuildId() ?? this.options.guildId,
         targetDiscordId: input.targetId,
         moderatorDiscordId: input.moderatorId,
         action: "unban",
@@ -486,22 +547,35 @@ export class ModerationService {
 
   /* ----------------------------- channel actions --------------------------- */
 
-  async purge(input: { channelId: string; moderatorId: string; count: number; reason: string; targetId?: string; ipAddress?: string | null }): Promise<{ moderationCase: ModerationCaseRow; deleted: number }> {
+  async purge(input: {
+    channelId: string;
+    moderatorId: string;
+    count: number;
+    reason: string;
+    targetId?: string;
+    ipAddress?: string | null;
+  }): Promise<{ moderationCase: ModerationCaseRow; deleted: number }> {
     const { db, discord } = this.options;
     const config = await this.getConfig();
     const reason = cleanReason(input.reason);
     if (!Number.isInteger(input.count) || input.count < 1 || input.count > config.purgeMaxMessages) {
       throw new ValidationError(`Count must be between 1 and ${config.purgeMaxMessages}`);
     }
-    if (input.targetId) this.assertTargetAllowed(input.targetId, "purged");
+    if (input.targetId) await this.assertTargetAllowed(input.targetId, "purged");
 
     const messages = await discord.getChannelMessages(input.channelId, { limit: input.count });
-    const ids = messages.filter((message) => !input.targetId || message.authorId === input.targetId).map((message) => message.id);
-    const deleted = await discord.bulkDeleteMessages(input.channelId, ids, `Guardian purge: ${reason}`.slice(0, 512));
+    const ids = messages
+      .filter((message) => !input.targetId || message.authorId === input.targetId)
+      .map((message) => message.id);
+    const deleted = await discord.bulkDeleteMessages(
+      input.channelId,
+      ids,
+      `Guardian purge: ${reason}`.slice(0, 512),
+    );
 
     const moderationCase = await db.transaction(async (tx) => {
       const created = await createCase(tx, {
-        guildId: this.options.guildId,
+        guildId: currentGuildId() ?? this.options.guildId,
         targetDiscordId: input.targetId ?? input.channelId,
         moderatorDiscordId: input.moderatorId,
         action: "purge",
@@ -524,7 +598,13 @@ export class ModerationService {
     return { moderationCase, deleted };
   }
 
-  async slowmode(input: { channelId: string; moderatorId: string; seconds: number; reason: string; ipAddress?: string | null }): Promise<ModerationCaseRow> {
+  async slowmode(input: {
+    channelId: string;
+    moderatorId: string;
+    seconds: number;
+    reason: string;
+    ipAddress?: string | null;
+  }): Promise<ModerationCaseRow> {
     const { db, discord } = this.options;
     const reason = cleanReason(input.reason);
     if (!Number.isInteger(input.seconds) || input.seconds < 0 || input.seconds > 21_600) {
@@ -533,7 +613,7 @@ export class ModerationService {
     await discord.setChannelSlowmode(input.channelId, input.seconds, `Guardian: ${reason}`.slice(0, 512));
     const moderationCase = await db.transaction(async (tx) => {
       const created = await createCase(tx, {
-        guildId: this.options.guildId,
+        guildId: currentGuildId() ?? this.options.guildId,
         targetDiscordId: input.channelId,
         moderatorDiscordId: input.moderatorId,
         action: "slowmode",
@@ -563,7 +643,7 @@ export class ModerationService {
     const reason = cleanReason(input.reason);
     return db.transaction(async (tx) => {
       const created = await createCase(tx, {
-        guildId: this.options.guildId,
+        guildId: currentGuildId() ?? this.options.guildId,
         targetDiscordId: input.targetId,
         moderatorDiscordId: input.moderatorId,
         action: "note",
@@ -586,14 +666,18 @@ export class ModerationService {
 
   /* --------------------------------- cases --------------------------------- */
 
-  async getCase(caseId: string): Promise<{ moderationCase: ModerationCaseRow; evidence: Awaited<ReturnType<typeof listEvidence>> }> {
+  async getCase(
+    caseId: string,
+  ): Promise<{ moderationCase: ModerationCaseRow; evidence: Awaited<ReturnType<typeof listEvidence>> }> {
     const moderationCase = await getCaseById(this.options.db, caseId);
     if (!moderationCase || moderationCase.deletedAt) throw new NotFoundError("Case not found");
     return { moderationCase, evidence: await listEvidence(this.options.db, caseId) };
   }
 
   /** Looks a case up by the number shown to staff. */
-  async getCaseByNumber(caseNumber: number): Promise<{ moderationCase: ModerationCaseRow; evidence: Awaited<ReturnType<typeof listEvidence>> }> {
+  async getCaseByNumber(
+    caseNumber: number,
+  ): Promise<{ moderationCase: ModerationCaseRow; evidence: Awaited<ReturnType<typeof listEvidence>> }> {
     const moderationCase = await getCaseByNumber(this.options.db, caseNumber);
     if (!moderationCase || moderationCase.deletedAt) throw new NotFoundError("Case not found");
     return { moderationCase, evidence: await listEvidence(this.options.db, moderationCase.id) };
@@ -603,13 +687,21 @@ export class ModerationService {
     return listCases(this.options.db, filters);
   }
 
-  async addEvidence(caseId: string, input: Omit<Parameters<typeof createEvidence>[1], "caseId">): Promise<void> {
+  async addEvidence(
+    caseId: string,
+    input: Omit<Parameters<typeof createEvidence>[1], "caseId">,
+  ): Promise<void> {
     const moderationCase = await getCaseById(this.options.db, caseId);
     if (!moderationCase) throw new NotFoundError("Case not found");
     await createEvidence(this.options.db, { ...input, caseId });
   }
 
-  async editCaseReason(input: { caseId: string; actorId: string; reason: string; ipAddress?: string | null }): Promise<ModerationCaseRow> {
+  async editCaseReason(input: {
+    caseId: string;
+    actorId: string;
+    reason: string;
+    ipAddress?: string | null;
+  }): Promise<ModerationCaseRow> {
     const { db } = this.options;
     const reason = cleanReason(input.reason);
     const existing = await getCaseById(db, input.caseId);
@@ -633,7 +725,12 @@ export class ModerationService {
   }
 
   /** Soft-deletes a case. The row and its audit trail are kept. */
-  async deleteCase(input: { caseId: string; actorId: string; reason: string; ipAddress?: string | null }): Promise<void> {
+  async deleteCase(input: {
+    caseId: string;
+    actorId: string;
+    reason: string;
+    ipAddress?: string | null;
+  }): Promise<void> {
     const { db } = this.options;
     const reason = cleanReason(input.reason);
     const existing = await getCaseById(db, input.caseId);
@@ -659,7 +756,11 @@ export class ModerationService {
 
   /* -------------------------------- appeals -------------------------------- */
 
-  async submitAppeal(input: { caseId: string; submittedBy: string; reason: string }): Promise<{ appealId: string }> {
+  async submitAppeal(input: {
+    caseId: string;
+    submittedBy: string;
+    reason: string;
+  }): Promise<{ appealId: string }> {
     const { db } = this.options;
     const reason = cleanReason(input.reason);
     const moderationCase = await getCaseById(db, input.caseId);
@@ -670,7 +771,8 @@ export class ModerationService {
     if (!["ban", "kick", "timeout", "quarantine"].includes(moderationCase.action)) {
       throw new ValidationError("This case type cannot be appealed");
     }
-    if (await getOpenAppealForCase(db, input.caseId)) throw new ConflictError("An appeal for this case is already pending");
+    if (await getOpenAppealForCase(db, input.caseId))
+      throw new ConflictError("An appeal for this case is already pending");
 
     const appealId = await db.transaction(async (tx) => {
       const appeal = await createAppeal(tx, {
@@ -710,7 +812,9 @@ export class ModerationService {
           ],
         },
       })
-      .catch((error: unknown) => this.options.logger.error({ err: error, appealId }, "appeal notification failed"));
+      .catch((error: unknown) =>
+        this.options.logger.error({ err: error, appealId }, "appeal notification failed"),
+      );
     return { appealId };
   }
 
@@ -734,20 +838,32 @@ export class ModerationService {
     if (input.decision === "approved") {
       // Lift the Discord-side punishment before recording the decision.
       if (moderationCase.action === "ban") {
-        await discord.unbanMember(moderationCase.targetDiscordId, `Guardian appeal approved: ${notes}`.slice(0, 512));
+        await discord.unbanMember(
+          moderationCase.targetDiscordId,
+          `Guardian appeal approved: ${notes}`.slice(0, 512),
+        );
       } else if (moderationCase.action === "timeout") {
-        await discord.clearTimeout(moderationCase.targetDiscordId, `Guardian appeal approved: ${notes}`.slice(0, 512));
+        await discord.clearTimeout(
+          moderationCase.targetDiscordId,
+          `Guardian appeal approved: ${notes}`.slice(0, 512),
+        );
       }
     }
 
     const updated = await db.transaction(async (tx) => {
-      const reviewed = await reviewAppeal(tx, input.appealId, { status: input.decision, reviewedBy: input.reviewerId, reviewNotes: notes });
+      const reviewed = await reviewAppeal(tx, input.appealId, {
+        status: input.decision,
+        reviewedBy: input.reviewerId,
+        reviewNotes: notes,
+      });
       if (!reviewed) throw new ConflictError("Appeal has already been decided");
       if (input.decision === "approved") {
-        const punishmentType = moderationCase.action === "ban" ? "ban" : moderationCase.action === "timeout" ? "timeout" : null;
+        const punishmentType =
+          moderationCase.action === "ban" ? "ban" : moderationCase.action === "timeout" ? "timeout" : null;
         if (punishmentType) {
           const active = await getActivePunishment(tx, moderationCase.targetDiscordId, punishmentType);
-          if (active) await endPunishment(tx, active.id, { status: "revoked", endReason: `Appeal approved: ${notes}` });
+          if (active)
+            await endPunishment(tx, active.id, { status: "revoked", endReason: `Appeal approved: ${notes}` });
         }
       }
       const row = await updateCase(tx, appeal.caseId, { appealStatus: input.decision });

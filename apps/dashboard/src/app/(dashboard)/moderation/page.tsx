@@ -17,7 +17,7 @@ export default async function ModerationPage({ searchParams }: { searchParams: P
     can(session, "moderation.manage_appeals")
       ? services.moderation.listAppeals({ status: "pending", page: 1, pageSize: 20 })
       : Promise.resolve(null),
-    listAutomodRules(db, services.config.discordGuildId),
+    listAutomodRules(db, session.tenant?.guildId ?? services.config.discordGuildId),
   ]);
 
   return (

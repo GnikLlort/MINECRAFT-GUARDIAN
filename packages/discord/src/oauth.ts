@@ -23,6 +23,16 @@ export interface OAuthUser {
   avatarUrl: string | null;
 }
 
+export interface OAuthGuild {
+  id: string;
+  name: string;
+  iconUrl: string | null;
+  /** True when the user owns the guild. */
+  owner: boolean;
+  /** Permission bitfield the user has in the guild, as a string. */
+  permissions: string;
+}
+
 export interface OAuthGuildMember {
   roleIds: string[];
   nick: string | null;
@@ -45,6 +55,14 @@ interface RawOAuthUser {
   username: string;
   global_name?: string | null;
   avatar?: string | null;
+}
+
+interface RawOAuthGuild {
+  id: string;
+  name: string;
+  icon?: string | null;
+  owner?: boolean;
+  permissions?: string;
 }
 
 interface RawOAuthMember {
@@ -125,6 +143,28 @@ export class DiscordOAuthClient {
         ? `https://cdn.discordapp.com/avatars/${raw.id}/${raw.avatar}.png?size=128`
         : `https://cdn.discordapp.com/embed/avatars/${Number((BigInt(raw.id) >> 22n) % 6n)}.png`,
     };
+  }
+
+  /**
+   * Guilds the user is a member of, with their permission bitfield.
+   * Requires the `guilds` scope (requested during login only).
+   */
+  async getCurrentUserGuilds(accessToken: string): Promise<OAuthGuild[]> {
+    const raw = await this.request<RawOAuthGuild[]>(`${DISCORD_API_BASE}/users/@me/guilds`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!Array.isArray(raw)) throw new ExternalServiceError("Discord returned an invalid guild list");
+    return raw
+      .filter((guild) => isSnowflake(guild?.id))
+      .map((guild) => ({
+        id: guild.id,
+        name: guild.name,
+        iconUrl: guild.icon
+          ? `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png?size=64`
+          : null,
+        owner: guild.owner === true,
+        permissions: typeof guild.permissions === "string" ? guild.permissions : "0",
+      }));
   }
 
   /** Returns null when the user is not a member of the guild. */
