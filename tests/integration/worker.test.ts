@@ -27,7 +27,7 @@ import {
 import { QUEUE, QUEUE_DEFINITIONS, buildSchedules, everySeconds, type QueueName } from "../../apps/worker/src/queues.js";
 import { createWorker, type WorkerHandle } from "../../apps/worker/src/worker.js";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
-import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
+import { createTestDatabase, TEST_TENANT_ID, type TestDatabase } from "../helpers/postgres.js";
 
 const OWNER = "100000000000000001";
 const MEMBER = "200000000000000002";
@@ -336,11 +336,11 @@ describe("notifications.retry", () => {
   it("delivers pending rows and stops on a deleted channel", async () => {
     const { run, discord } = makeHarness();
     await testDb.handle.pool.query(
-      `INSERT INTO notification_deliveries (dedupe_key, kind, channel_id, payload, status, created_at) VALUES
-         ('a', 'minecraft.offline', $1, '{"content":"one"}'::jsonb, 'pending', now() - interval '1 minute'),
-         ('b', 'minecraft.offline', $2, '{"content":"two"}'::jsonb, 'pending', now() - interval '1 minute'),
-         ('c', 'minecraft.offline', $1, '{"content":"three"}'::jsonb, 'sent', now() - interval '1 minute'),
-         ('d', 'minecraft.offline', $1, '{"content":"four"}'::jsonb, 'pending', now())`,
+      `INSERT INTO notification_deliveries (tenant_id, dedupe_key, kind, channel_id, payload, status, created_at) VALUES
+         ('${TEST_TENANT_ID}', 'a', 'minecraft.offline', $1, '{"content":"one"}'::jsonb, 'pending', now() - interval '1 minute'),
+         ('${TEST_TENANT_ID}', 'b', 'minecraft.offline', $2, '{"content":"two"}'::jsonb, 'pending', now() - interval '1 minute'),
+         ('${TEST_TENANT_ID}', 'c', 'minecraft.offline', $1, '{"content":"three"}'::jsonb, 'sent', now() - interval '1 minute'),
+         ('${TEST_TENANT_ID}', 'd', 'minecraft.offline', $1, '{"content":"four"}'::jsonb, 'pending', now())`,
       [CHANNEL, MISSING_CHANNEL],
     );
 
@@ -452,9 +452,9 @@ describe("maintenance.prune", () => {
       },
     ]);
     await testDb.handle.pool.query(
-      `INSERT INTO notification_deliveries (dedupe_key, kind, channel_id, payload, status, created_at) VALUES
-         ('old', 'minecraft.offline', $1, '{}'::jsonb, 'sent', now() - interval '60 days'),
-         ('new', 'minecraft.offline', $1, '{}'::jsonb, 'sent', now() - interval '2 days')`,
+      `INSERT INTO notification_deliveries (tenant_id, dedupe_key, kind, channel_id, payload, status, created_at) VALUES
+         ('${TEST_TENANT_ID}', 'old', 'minecraft.offline', $1, '{}'::jsonb, 'sent', now() - interval '60 days'),
+         ('${TEST_TENANT_ID}', 'new', 'minecraft.offline', $1, '{}'::jsonb, 'sent', now() - interval '2 days')`,
       [CHANNEL],
     );
     const verification = await testDb.handle.pool.query<{ id: string }>(
@@ -589,8 +589,8 @@ describe("pg-boss runtime", () => {
   it("registers queues and schedules and runs a job end to end", async () => {
     const harness = makeHarness();
     await testDb.handle.pool.query(
-      `INSERT INTO notification_deliveries (dedupe_key, kind, channel_id, payload, status, created_at)
-       VALUES ('queued', 'minecraft.offline', $1, '{"content":"queued"}'::jsonb, 'pending', now() - interval '1 minute')`,
+      `INSERT INTO notification_deliveries (tenant_id, dedupe_key, kind, channel_id, payload, status, created_at)
+       VALUES ('${TEST_TENANT_ID}', 'queued', 'minecraft.offline', $1, '{"content":"queued"}'::jsonb, 'pending', now() - interval '1 minute')`,
       [CHANNEL],
     );
     let worker: WorkerHandle | undefined;

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { auditLogs, dashboardSessions, oauthStates, users, type Database } from "@guardian/database";
 import { DiscordOAuthClient } from "@guardian/discord";
@@ -192,6 +192,15 @@ describe("completeLogin", () => {
     const audits = await db.select().from(auditLogs).where(eq(auditLogs.action, "auth.login"));
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({ actorId: SUPPORT, result: "success" });
+  });
+
+  it("preserves a successful login when token revocation throws", async () => {
+    await authz.assignRole({ discordId: SUPPORT, role: "SUPPORT", assignedBy: OWNER });
+    const client = (auth as unknown as { options: { oauth: DiscordOAuthClient } }).options.oauth;
+    vi.spyOn(client, "revokeToken").mockRejectedValue(new Error("failure with sensitive details"));
+    const result = await login();
+    expect(result.session.session.discordId).toBe(SUPPORT);
+    expect(await auth.authenticate(result.sessionToken)).not.toBeNull();
   });
 
   it("lets the owner in through the tenant membership, not the owner flag", async () => {
