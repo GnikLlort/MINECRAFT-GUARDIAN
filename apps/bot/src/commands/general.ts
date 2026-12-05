@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { systemHealth } from "@guardian/database";
+import { requireTenantId, systemHealth } from "@guardian/database";
 import { EMBED_COLORS, buildEmbed } from "@guardian/notifications";
 import { PERMISSION_LABELS } from "@guardian/permissions";
 import { relativeTime } from "./helpers.js";
@@ -24,11 +24,16 @@ export const helpCommand: CommandDefinition = {
       execute: async (ctx, _input, io) => {
         // Imported lazily so the registry and this module do not form a cycle.
         const { COMMAND_DEFINITIONS } = await import("./index.js");
+        const tenantId = await requireTenantId(ctx.db);
+        const entitlements = await ctx.entitlements.resolve(tenantId);
         const lines: string[] = [];
         for (const definition of COMMAND_DEFINITIONS) {
           const usable: string[] = [];
           for (const sub of definition.subcommands) {
-            if (sub.permission === null || (await ctx.authz.authorize(io.actorId, sub.permission))) {
+            const authorized =
+              sub.permission === null || (await ctx.authz.authorize(io.actorId, sub.permission));
+            const entitled = !sub.feature || entitlements.entitlements[sub.feature].enabled;
+            if (authorized && entitled) {
               usable.push(sub.name === null ? "" : `\`${sub.name}\``);
             }
           }
@@ -44,7 +49,13 @@ export const helpCommand: CommandDefinition = {
             : "You do not hold any staff permissions. The dashboard is where roles are assigned.",
         ].join("\n");
         await io.reply({
-          embeds: [buildEmbed({ title: "Minecraft Guardian", description: description.slice(0, 4096), color: EMBED_COLORS.info })],
+          embeds: [
+            buildEmbed({
+              title: "Minecraft Guardian",
+              description: description.slice(0, 4096),
+              color: EMBED_COLORS.info,
+            }),
+          ],
         });
       },
     }),
@@ -80,7 +91,11 @@ export const statusCommand: CommandDefinition = {
             : "healthy";
         await io.reply({
           embeds: [
-            buildEmbed({ title: "System status", description, color: STATUS_COLORS[worst] ?? EMBED_COLORS.neutral }),
+            buildEmbed({
+              title: "System status",
+              description,
+              color: STATUS_COLORS[worst] ?? EMBED_COLORS.neutral,
+            }),
           ],
         });
       },

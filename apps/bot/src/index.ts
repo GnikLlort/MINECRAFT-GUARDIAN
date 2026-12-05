@@ -1,7 +1,6 @@
 import { loadBotConfig, loadDotEnv } from "@guardian/config";
 import { createDatabase } from "@guardian/database";
 import { DiscordRestGateway } from "@guardian/discord";
-import { bootstrapOwner } from "@guardian/permissions";
 import { createHealthServer, createLogger, type HealthCheck } from "@guardian/shared";
 import { Events } from "discord.js";
 import { attachHandlers, createClient, registerCommands } from "./client.js";
@@ -16,16 +15,19 @@ async function main(): Promise<void> {
   const logger = createLogger({ service: "bot", level: config.logLevel });
 
   const database = createDatabase({
-    connectionString: config.databaseUrl,
+    connectionString: config.botDatabaseUrl,
     max: 8,
     applicationName: "guardian-bot",
+    ...(config.tenantContextSigningKey
+      ? {
+          tenantContextSecret: config.tenantContextSigningKey,
+          tenantContextRole: "guardian_bot" as const,
+          tenantContextKeyId: config.tenantContextKeyId,
+        }
+      : {}),
   });
-  // The owner identity comes from the environment only, never from Discord.
-  await bootstrapOwner(
-    database.db,
-    { ownerDiscordId: config.ownerDiscordId, discordGuildId: config.discordGuildId },
-    { actor: "system", logger },
-  );
+  // Owner bootstrap is a separate operator action. Runtime roles must not
+  // perform unscoped platform writes during startup.
 
   const discord = new DiscordRestGateway({
     token: config.discordToken,
@@ -74,16 +76,22 @@ async function main(): Promise<void> {
         ownerId: guild.ownerId,
         memberCount: guild.memberCount,
       })
-      .catch((error: unknown) => logger.error({ err: error, guildId: guild.id }, "tenant provisioning failed"));
+      .catch((error: unknown) =>
+        logger.error({ err: error, guildId: guild.id }, "tenant provisioning failed"),
+      );
   });
   client.on(Events.GuildDelete, (guild) => {
     void runtime
       .recordRemoval(guild.id)
-      .catch((error: unknown) => logger.error({ err: error, guildId: guild.id }, "recording bot removal failed"));
+      .catch((error: unknown) =>
+        logger.error({ err: error, guildId: guild.id }, "recording bot removal failed"),
+      );
   });
 
   const refresh = setInterval(() => {
-    void runtime.refreshAll().catch((error: unknown) => logger.error({ err: error }, "security config refresh failed"));
+    void runtime
+      .refreshAll()
+      .catch((error: unknown) => logger.error({ err: error }, "security config refresh failed"));
   }, CONFIG_REFRESH_MS);
   refresh.unref();
 
@@ -95,19 +103,28 @@ async function main(): Promise<void> {
     liveness: () => !stopping && client.isReady(),
     readiness: async () => {
       const checks: Record<string, HealthCheck> = {
-        discord: { status: client.isReady() ? "ok" : "fail", message: client.isReady() ? undefined : "gateway not connected" },
+        discord: {
+          status: client.isReady() ? "ok" : "fail",
+          message: client.isReady() ? undefined : "gateway not connected",
+        },
       };
       try {
         await database.pool.query("SELECT 1");
         checks.database = { status: "ok" };
       } catch (error) {
-        checks.database = { status: "fail", message: error instanceof Error ? error.message : "database unreachable" };
+        checks.database = {
+          status: "fail",
+          message: error instanceof Error ? error.message : "database unreachable",
+        };
       }
       return checks;
     },
   });
   await health.start();
-  logger.info({ port: config.healthPort, botUserId, messageContent: config.enableMessageContentIntent }, "bot ready");
+  logger.info(
+    { port: config.healthPort, botUserId, messageContent: config.enableMessageContentIntent },
+    "bot ready",
+  );
 
   const shutdown = (signal: string): void => {
     if (stopping) return;

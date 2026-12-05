@@ -1,7 +1,9 @@
 import { economyCommand, giveawayCommand, levelCommand, ticketCommand } from "./community.js";
 import { helpCommand, statusCommand } from "./general.js";
+import { guardianCommand } from "./guardian.js";
 import { minecraftCommand } from "./minecraft.js";
-import { moderationCommand } from "./moderation.js";
+import { moderationAliasCommand, moderationCommand } from "./moderation.js";
+import { adminCommand } from "./admin.js";
 import { securityCommand } from "./security.js";
 import type { CommandDefinition, CommandLeaf } from "./types.js";
 
@@ -12,7 +14,10 @@ export { parseDuration, formatDuration } from "./helpers.js";
 export const COMMAND_DEFINITIONS: CommandDefinition[] = [
   helpCommand,
   statusCommand,
+  guardianCommand,
+  adminCommand,
   moderationCommand,
+  moderationAliasCommand,
   securityCommand,
   minecraftCommand,
   ticketCommand,

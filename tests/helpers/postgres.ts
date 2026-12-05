@@ -92,6 +92,7 @@ export async function createTestDatabase(): Promise<TestDatabase> {
   await admin.connect();
   try {
     await admin.query(`CREATE DATABASE ${name} TEMPLATE ${TEMPLATE_DB}`);
+    await admin.query(`GRANT CREATE ON DATABASE ${name} TO guardian_schema_owner`);
   } finally {
     await admin.end();
   }

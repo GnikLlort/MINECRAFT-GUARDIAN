@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { tenantRef } from "./tenant.js";
 import {
   boolean,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -10,6 +11,7 @@ import {
   pgTable,
   text,
   timestamp,
+  unique,
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
@@ -33,7 +35,12 @@ export const serverStatusEnum = pgEnum("server_status", ["unknown", "online", "o
 
 export const incidentStatusEnum = pgEnum("incident_status", ["open", "resolved"]);
 
-export const aggregateGranularityEnum = pgEnum("aggregate_granularity", ["hourly", "daily", "weekly", "monthly"]);
+export const aggregateGranularityEnum = pgEnum("aggregate_granularity", [
+  "hourly",
+  "daily",
+  "weekly",
+  "monthly",
+]);
 
 /* -------------------------------------------------------------------------- */
 /* Servers                                                                     */
@@ -93,6 +100,7 @@ export const minecraftServers = pgTable(
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
   },
   (table) => [
+    unique("minecraft_servers_tenant_id_id_uniq").on(table.tenantId, table.id),
     uniqueIndex("minecraft_servers_name_uniq")
       .on(table.tenantId, table.name)
       .where(sql`${table.deletedAt} IS NULL`),
@@ -109,9 +117,7 @@ export const serverChecks = pgTable(
   {
     id: uuid("id").defaultRandom().primaryKey(),
     tenantId: tenantRef(),
-    serverId: uuid("server_id")
-      .notNull()
-      .references(() => minecraftServers.id, { onDelete: "cascade" }),
+    serverId: uuid("server_id").notNull(),
     checkedAt: timestamp("checked_at", { withTimezone: true }).notNull().defaultNow(),
     online: boolean("online").notNull(),
     latencyMs: integer("latency_ms"),
@@ -126,6 +132,11 @@ export const serverChecks = pgTable(
     errorMessage: text("error_message"),
   },
   (table) => [
+    foreignKey({
+      name: "server_checks_server_tenant_fk",
+      columns: [table.tenantId, table.serverId],
+      foreignColumns: [minecraftServers.tenantId, minecraftServers.id],
+    }).onDelete("cascade"),
     index("server_checks_server_idx").on(table.serverId, table.checkedAt),
     index("server_checks_checked_idx").on(table.checkedAt),
   ],
@@ -136,9 +147,7 @@ export const serverIncidents = pgTable(
   {
     id: uuid("id").defaultRandom().primaryKey(),
     tenantId: tenantRef(),
-    serverId: uuid("server_id")
-      .notNull()
-      .references(() => minecraftServers.id, { onDelete: "cascade" }),
+    serverId: uuid("server_id").notNull(),
     status: incidentStatusEnum("status").notNull().default("open"),
     /** First failed check of the streak. */
     startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
@@ -157,6 +166,11 @@ export const serverIncidents = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    foreignKey({
+      name: "server_incidents_server_tenant_fk",
+      columns: [table.tenantId, table.serverId],
+      foreignColumns: [minecraftServers.tenantId, minecraftServers.id],
+    }).onDelete("cascade"),
     uniqueIndex("server_incidents_open_uniq")
       .on(table.serverId)
       .where(sql`${table.status} = 'open'`),
@@ -169,9 +183,7 @@ export const maintenanceWindows = pgTable(
   {
     id: uuid("id").defaultRandom().primaryKey(),
     tenantId: tenantRef(),
-    serverId: uuid("server_id")
-      .notNull()
-      .references(() => minecraftServers.id, { onDelete: "cascade" }),
+    serverId: uuid("server_id").notNull(),
     title: text("title").notNull(),
     startsAt: timestamp("starts_at", { withTimezone: true }).notNull(),
     endsAt: timestamp("ends_at", { withTimezone: true }).notNull(),
@@ -182,7 +194,14 @@ export const maintenanceWindows = pgTable(
     createdBy: text("created_by").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index("maintenance_windows_server_idx").on(table.serverId, table.startsAt, table.endsAt)],
+  (table) => [
+    foreignKey({
+      name: "maintenance_windows_server_tenant_fk",
+      columns: [table.tenantId, table.serverId],
+      foreignColumns: [minecraftServers.tenantId, minecraftServers.id],
+    }).onDelete("cascade"),
+    index("maintenance_windows_server_idx").on(table.serverId, table.startsAt, table.endsAt),
+  ],
 );
 
 /**
@@ -217,9 +236,7 @@ export const uptimeAggregates = pgTable(
   {
     id: uuid("id").defaultRandom().primaryKey(),
     tenantId: tenantRef(),
-    serverId: uuid("server_id")
-      .notNull()
-      .references(() => minecraftServers.id, { onDelete: "cascade" }),
+    serverId: uuid("server_id").notNull(),
     granularity: aggregateGranularityEnum("granularity").notNull(),
     bucketStart: timestamp("bucket_start", { withTimezone: true }).notNull(),
     totalChecks: integer("total_checks").notNull(),
@@ -233,6 +250,11 @@ export const uptimeAggregates = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    foreignKey({
+      name: "uptime_aggregates_server_tenant_fk",
+      columns: [table.tenantId, table.serverId],
+      foreignColumns: [minecraftServers.tenantId, minecraftServers.id],
+    }).onDelete("cascade"),
     uniqueIndex("uptime_aggregates_uniq").on(table.serverId, table.granularity, table.bucketStart),
     index("uptime_aggregates_lookup_idx").on(table.serverId, table.granularity, table.bucketStart),
   ],

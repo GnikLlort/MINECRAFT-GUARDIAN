@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it, inject } from "vitest";
 import { createDatabase, resolveMigrationsFolder, runMigrations } from "@guardian/database";
+import { provisionDatabaseRoles } from "../../scripts/security/provision-database-roles.js";
 
 /**
  * Upgrades a database that only has the pre-multi-tenant schema (0000–0003)
@@ -85,11 +86,29 @@ beforeAll(async () => {
     await legacy.close();
   }
 
+  // Prepare restricted roles and pgcrypto before the guarded migrations. The
+  // administrator remains responsible for provisioning; migrations themselves
+  // never create extension objects using the app login.
+  await provisionDatabaseRoles({
+    adminUrl: databaseUrl,
+    passwords: {
+      migrator: "guardian_migrator_test_only",
+      app: "guardian_app_test_only",
+      auth: "guardian_auth_test_only",
+      bot: "guardian_bot_test_only",
+      worker: "guardian_worker_test_only",
+    },
+    signingKey: Buffer.from("integration-test-tenant-context-key-is-32-bytes-minimum"),
+    signingKeyId: "current",
+    ownerDiscordId: LEGACY_OWNER,
+  });
+
   // The real upgrade.
   const upgraded = createDatabase({
     connectionString: databaseUrl,
     max: 4,
     applicationName: "guardian-upgrade",
+    sessionRole: "guardian_schema_owner",
   });
   try {
     await runMigrations(upgraded.db);
@@ -176,7 +195,7 @@ describe("legacy single-guild upgrade", () => {
       expect(subscription.rows).toEqual([{ status: "active", code: "free" }]);
 
       const rls = await handle.pool.query<{ n: number }>(
-        "SELECT count(*)::int AS n FROM pg_policies WHERE schemaname = 'public' AND policyname = 'tenant_isolation'",
+        "SELECT count(*)::int AS n FROM pg_policies WHERE schemaname = 'public' AND policyname = 'guardian_authenticated_tenant'",
       );
       expect(rls.rows[0]?.n).toBeGreaterThan(40);
     } finally {

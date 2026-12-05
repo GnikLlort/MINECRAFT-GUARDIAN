@@ -21,12 +21,16 @@ export async function GET(request: Request): Promise<Response> {
     if (error) {
       // `access_denied` is the user pressing Cancel on Discord's screen.
       const reason = error === "access_denied" ? "cancelled" : "discord_error";
-      return redirect(`/servers?install=${reason}`);
+      return redirect(`/servers?install=${reason}`, {
+        "set-cookie": serializeCookie(INSTALL_COOKIE_NAME, "", { maxAgeSeconds: 0, secure }),
+      });
     }
 
     const guarded = await guard(request, deps, { tenantOptional: true });
     if (isResponse(guarded)) {
-      return redirect(`/login?next=${encodeURIComponent("/api/install/start")}`);
+      return redirect(`/login?next=${encodeURIComponent("/servers")}`, {
+        "set-cookie": serializeCookie(INSTALL_COOKIE_NAME, "", { maxAgeSeconds: 0, secure }),
+      });
     }
 
     const state = url.searchParams.get("state") ?? "";
@@ -42,7 +46,9 @@ export async function GET(request: Request): Promise<Response> {
         userAgent: request.headers.get("user-agent"),
       });
       const location = `/onboarding?installed=${result.created ? "new" : "existing"}${
-        result.missingPermissions.length > 0 ? `&missing=${encodeURIComponent(result.missingPermissions.join(","))}` : ""
+        result.missingPermissions.length > 0
+          ? `&missing=${encodeURIComponent(result.missingPermissions.join(","))}`
+          : ""
       }`;
       return redirect(location, {
         "set-cookie": serializeCookie(TENANT_COOKIE_NAME, result.tenant.id, {

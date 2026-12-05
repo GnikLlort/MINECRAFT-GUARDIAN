@@ -5,8 +5,13 @@ import { DiscordOAuthClient, DiscordRestGateway } from "@guardian/discord";
 import { AnalyticsService } from "@guardian/analytics";
 import { MinecraftMonitor } from "@guardian/minecraft";
 import { AutomodService, ModerationService } from "@guardian/moderation";
-import { ChannelDirectory, NotificationRouter, NotificationService, ServerSetupService } from "@guardian/notifications";
-import { AuthorizationService, EntitlementService, bootstrapOwner } from "@guardian/permissions";
+import {
+  ChannelDirectory,
+  NotificationRouter,
+  NotificationService,
+  ServerSetupService,
+} from "@guardian/notifications";
+import { AuthorizationService, EntitlementService } from "@guardian/permissions";
 import { LockdownService, SecurityConfigService, VerificationService } from "@guardian/security";
 import { createLogger, type DiscordGateway, type Logger } from "@guardian/shared";
 import { AuthService } from "./auth.js";
@@ -17,6 +22,7 @@ export interface Services {
   config: DashboardConfig;
   logger: Logger;
   database: DatabaseHandle;
+  authDatabase: DatabaseHandle;
   discord: DiscordGateway;
   oauth: DiscordOAuthClient;
   auth: AuthService;
@@ -49,6 +55,8 @@ export interface ServicesOptions {
   logger?: Logger;
   /** Injected in tests. A handle is opened from `config.databaseUrl` otherwise. */
   database?: DatabaseHandle;
+  /** Restricted identity-only database login, separate from tenant data access. */
+  authDatabase?: DatabaseHandle;
   discord?: DiscordGateway;
   oauth?: DiscordOAuthClient;
   /** Bot user ID; automated moderation cases are attributed to it. */
@@ -66,8 +74,29 @@ export function createServices(options: ServicesOptions): Services {
   const logger = options.logger ?? createLogger({ service: "dashboard", level: config.logLevel });
   const database =
     options.database ??
-    createDatabase({ connectionString: config.databaseUrl, max: 10, applicationName: "guardian-dashboard" });
+    createDatabase({
+      connectionString: config.databaseUrl,
+      max: 10,
+      applicationName: "guardian-dashboard",
+      ...(config.tenantContextSigningKey
+        ? {
+            tenantContextSecret: config.tenantContextSigningKey,
+            tenantContextRole: "guardian_app" as const,
+            tenantContextKeyId: config.tenantContextKeyId,
+          }
+        : {}),
+    });
   const db = database.db;
+  const authDatabase =
+    options.authDatabase ??
+    (options.database && config.isTest
+      ? options.database
+      : createDatabase({
+          connectionString: config.authDatabaseUrl,
+          max: 5,
+          applicationName: "guardian-dashboard-auth",
+        }));
+  const authDb = authDatabase.db;
   // One gateway serves every tenant. It resolves the guild from the active
   // tenant scope at call time, falling back to DISCORD_GUILD_ID for a legacy
   // single-server installation.
@@ -98,7 +127,13 @@ export function createServices(options: ServicesOptions): Services {
   const notifications = new NotificationService(db, discord, logger);
   const dispatcher = new NotificationRouter({ db, notifications, logger });
   const channelDirectory = new ChannelDirectory({ db, discord, logger });
-  const serverSetup = new ServerSetupService({ db, discord, logger, directory: channelDirectory, router: dispatcher });
+  const serverSetup = new ServerSetupService({
+    db,
+    discord,
+    logger,
+    directory: channelDirectory,
+    router: dispatcher,
+  });
   const security = new SecurityConfigService(settings, db);
   const verification = new VerificationService({
     db,
@@ -135,15 +170,36 @@ export function createServices(options: ServicesOptions): Services {
     options.botUserId ?? "",
   );
   const monitor = new MinecraftMonitor({ db, dispatcher, logger });
-  const tickets = new TicketService({ db, discord, settings, logger, guildId: config.discordGuildId, dispatcher });
+  const tickets = new TicketService({
+    db,
+    discord,
+    settings,
+    logger,
+    guildId: config.discordGuildId,
+    dispatcher,
+  });
   const economy = new EconomyService({ db, discord, settings, logger, guildId: config.discordGuildId });
-  const engagement = new EngagementService({ db, discord, settings, logger, guildId: config.discordGuildId, dispatcher });
-  const giveaways = new GiveawayService({ db, discord, settings, logger, guildId: config.discordGuildId, dispatcher });
+  const engagement = new EngagementService({
+    db,
+    discord,
+    settings,
+    logger,
+    guildId: config.discordGuildId,
+    dispatcher,
+  });
+  const giveaways = new GiveawayService({
+    db,
+    discord,
+    settings,
+    logger,
+    guildId: config.discordGuildId,
+    dispatcher,
+  });
   const analytics = new AnalyticsService(db);
   const auth = new AuthService({
-    db,
+    db: authDb,
     oauth,
-    authz,
+    authz: new AuthorizationService(authDb, config.ownerDiscordId, { logger, cacheTtlMs: 0 }),
     logger,
     guildId: config.discordGuildId,
     ownerDiscordId: config.ownerDiscordId,
@@ -154,6 +210,7 @@ export function createServices(options: ServicesOptions): Services {
     config,
     logger,
     database,
+    authDatabase,
     discord,
     oauth,
     auth,
@@ -181,20 +238,12 @@ export function createServices(options: ServicesOptions): Services {
 
 let singleton: Promise<Services> | null = null;
 
-/**
- * Process-wide services for the Next.js runtime. The owner bootstrap runs
- * once before the first request is served.
- */
+/** Process-wide services for the Next.js runtime. */
 export function getServices(): Promise<Services> {
   if (!singleton) {
     singleton = (async () => {
       loadDotEnv();
       const services = createServices({ config: loadDashboardConfig() });
-      await bootstrapOwner(
-        services.database.db,
-        { ownerDiscordId: services.config.ownerDiscordId, discordGuildId: services.config.discordGuildId },
-        { actor: "system", logger: services.logger },
-      );
       return services;
     })().catch((error: unknown) => {
       // A failed start must not be cached: the next request retries.

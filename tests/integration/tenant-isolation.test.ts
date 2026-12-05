@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { Client } from "pg";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -30,9 +30,6 @@ import {
 
 const MEMBER = "500000000000000005";
 const OTHER_GUILD = "900000000000000002";
-/** Non-owner role used to prove that RLS applies to connections that are not the table owner. */
-const PROBE_ROLE = `rls_probe_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-
 let testDb: TestDatabase;
 let db: Database;
 let otherTenantId: string;
@@ -43,9 +40,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  // The probe role only ever holds privileges in this database.
-  await testDb.handle.pool.query(`DROP OWNED BY ${PROBE_ROLE}`).catch(() => undefined);
-  await testDb.handle.pool.query(`DROP ROLE IF EXISTS ${PROBE_ROLE}`).catch(() => undefined);
   await testDb.stop();
 });
 
@@ -169,7 +163,7 @@ describe("tenant scope", () => {
 });
 
 describe("row level security", () => {
-  it("hides other tenants' rows from a non-owner connection", async () => {
+  it("rejects caller-forged tenant and platform GUCs on a direct guardian_app login", async () => {
     await runWithTenant({ tenantId: TEST_TENANT_ID, guildId: TEST_TENANT_GUILD_ID }, async () => {
       await createTicket(db, {
         guildId: TEST_TENANT_GUILD_ID,
@@ -187,24 +181,23 @@ describe("row level security", () => {
       });
     });
 
-    await testDb.handle.pool.query(`CREATE ROLE ${PROBE_ROLE} NOLOGIN`);
-    await testDb.handle.pool.query(`GRANT USAGE ON SCHEMA public TO ${PROBE_ROLE}`);
-    await testDb.handle.pool.query(`GRANT SELECT, INSERT ON tickets TO ${PROBE_ROLE}`);
-
-    const client = await testDb.handle.pool.connect();
+    const connection = new URL(testDb.url);
+    connection.username = "guardian_app";
+    connection.password = "guardian_app_test_only";
+    const client = new Client({ connectionString: connection.toString() });
+    await client.connect();
     try {
+      expect((await client.query("SELECT session_user")).rows[0]?.session_user).toBe("guardian_app");
       await client.query("BEGIN");
-      await client.query(`SET LOCAL ROLE ${PROBE_ROLE}`);
-
-      // No tenant and no platform flag: nothing is visible.
-      const blind = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM tickets");
-      expect(blind.rows[0]?.n).toBe(0);
-
       await client.query("SELECT set_config('app.tenant_id', $1, true)", [TEST_TENANT_ID]);
-      const scoped = await client.query<{ subject: string }>("SELECT subject FROM tickets ORDER BY number");
-      expect(scoped.rows.map((row) => row.subject)).toEqual(["mine"]);
-
-      // The policy's WITH CHECK refuses a row for another tenant.
+      const forgedTenant = await client.query<{ subject: string }>(
+        "SELECT subject FROM tickets ORDER BY number",
+      );
+      expect(forgedTenant.rows).toEqual([]);
+      await client.query("SELECT set_config('app.tenant_id', '', true)");
+      await client.query("SELECT set_config('app.platform', 'on', true)");
+      const forgedPlatform = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM tickets");
+      expect(forgedPlatform.rows[0]?.n).toBe(0);
       await client.query("SAVEPOINT probe");
       await expect(
         client.query(
@@ -214,19 +207,12 @@ describe("row level security", () => {
         ),
       ).rejects.toThrow(/row-level security/);
       await client.query("ROLLBACK TO SAVEPOINT probe");
-
-      await client.query("SELECT set_config('app.tenant_id', '', true)");
-      await client.query("SELECT set_config('app.platform', 'on', true)");
-      const platform = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM tickets");
-      expect(platform.rows[0]?.n).toBe(2);
-
       await client.query("ROLLBACK");
     } catch (error) {
-      // A failed statement aborts the transaction; always release a clean connection.
       await client.query("ROLLBACK").catch(() => undefined);
       throw error;
     } finally {
-      client.release();
+      await client.end();
     }
   });
 });

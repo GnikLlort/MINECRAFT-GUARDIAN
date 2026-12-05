@@ -15,10 +15,20 @@ import type { DbExecutor } from "./client.js";
  *   - `runWithPlatformScope(fn)` for platform administration and the few system
  *     queries that must span tenants (due-server dispatch, retention jobs).
  */
+export interface TenantActor {
+  id: string;
+  /** Dashboard session UUID; mandatory in production for human principals. */
+  sessionId?: string;
+  type: "discord" | "service" | "platform";
+  purpose: "user" | "bot" | "worker" | "platform";
+}
+
 export interface TenantScopeState {
   tenantId: string | null;
   /** Discord guild id of the tenant; avoids a lookup in Discord-facing call sites. */
   guildId: string | null;
+  /** Server-authenticated principal used only to mint a short-lived DB assertion. */
+  actor: TenantActor | null;
   platform: boolean;
 }
 
@@ -43,9 +53,13 @@ export class TenantScopeMismatchError extends Error {
 }
 
 /** Runs `fn` in the scope of one tenant. Nested scopes are rejected. */
-export function runWithTenant<T>(scope: string | { tenantId: string; guildId?: string | null }, fn: () => T): T {
+export function runWithTenant<T>(
+  scope: string | { tenantId: string; guildId?: string | null; actor?: TenantActor },
+  fn: () => T,
+): T {
   const tenantId = typeof scope === "string" ? scope : scope.tenantId;
   const guildId = typeof scope === "string" ? null : (scope.guildId ?? null);
+  const actor = typeof scope === "string" ? null : (scope.actor ?? null);
   if (!tenantId) throw new TenantContextError("A tenant id is required");
   const current = storage.getStore();
   if (current?.tenantId === tenantId) {
@@ -54,22 +68,38 @@ export function runWithTenant<T>(scope: string | { tenantId: string; guildId?: s
     }
     // A nested operation can supply the guild that an outer tenant-only scope
     // omitted, but cannot change an already-bound guild.
-    return !current.guildId && guildId
-      ? storage.run({ tenantId, guildId, platform: false }, fn)
-      : fn();
+    return storage.run(
+      {
+        ...current,
+        guildId: current.guildId ?? guildId,
+        // A verified platform scope may bind a fresh platform actor to one
+        // tenant; ordinary tenant scopes remain non-escalatable.
+        actor: current.platform ? (actor ?? current.actor) : (current.actor ?? actor),
+      },
+      fn,
+    );
   }
   if (current && !current.platform) {
     throw new TenantScopeMismatchError(
       "A tenant-scoped operation cannot start another tenant's scope in the same context",
     );
   }
-  return storage.run({ tenantId, guildId, platform: false }, fn);
+  return storage.run(
+    {
+      tenantId,
+      guildId,
+      actor: current?.platform ? (actor ?? current.actor) : (current?.actor ?? actor),
+      platform: false,
+    },
+    fn,
+  );
 }
 
 /** Runs `fn` with permission to query across tenants. Never used for requests. */
 export function runWithPlatformScope<T>(fn: () => T): T {
   if (storage.getStore()?.platform) return fn();
-  return storage.run({ tenantId: null, guildId: null, platform: true }, fn);
+  const current = storage.getStore();
+  return storage.run({ tenantId: null, guildId: null, actor: current?.actor ?? null, platform: true }, fn);
 }
 
 /**
@@ -79,8 +109,17 @@ export function runWithPlatformScope<T>(fn: () => T): T {
  * separate synchronous steps. Route handlers and jobs use `runWithTenant`
  * instead, which cannot leak past the callback.
  */
-export function enterTenantScope(scope: { tenantId: string; guildId?: string | null }): void {
-  storage.enterWith({ tenantId: scope.tenantId, guildId: scope.guildId ?? null, platform: false });
+export function enterTenantScope(scope: {
+  tenantId: string;
+  guildId?: string | null;
+  actor?: TenantActor;
+}): void {
+  storage.enterWith({
+    tenantId: scope.tenantId,
+    guildId: scope.guildId ?? null,
+    actor: scope.actor ?? storage.getStore()?.actor ?? null,
+    platform: false,
+  });
 }
 
 export function getTenantScope(): TenantScopeState | undefined {

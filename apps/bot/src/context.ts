@@ -7,7 +7,7 @@ import {
   NotificationService,
   type NotificationDispatcher,
 } from "@guardian/notifications";
-import { AuthorizationService } from "@guardian/permissions";
+import { AuthorizationService, EntitlementService } from "@guardian/permissions";
 import {
   LockdownService,
   MessageAnalyzer,
@@ -40,6 +40,7 @@ export interface BotContext {
   messageContentIntent: boolean;
 
   authz: AuthorizationService;
+  entitlements: EntitlementService;
   settings: SettingsRepository;
   notifications: NotificationService;
   /** Routes every notification to the channel configured for its category. */
@@ -87,6 +88,7 @@ export async function createBotContext(options: BotContextOptions): Promise<BotC
   const { db, discord, logger, guildId, ownerDiscordId } = options;
   const settings = new SettingsRepository(db);
   const authz = new AuthorizationService(db, ownerDiscordId);
+  const entitlements = new EntitlementService(db);
   const notifications = new NotificationService(db, discord, logger);
   const dispatcher = new NotificationRouter({ db, notifications, logger });
   const security = new SecurityConfigService(settings, db);
@@ -163,6 +165,7 @@ export async function createBotContext(options: BotContextOptions): Promise<BotC
     botUserId: options.botUserId,
     messageContentIntent: options.messageContentIntent,
     authz,
+    entitlements,
     settings,
     notifications,
     dispatcher,

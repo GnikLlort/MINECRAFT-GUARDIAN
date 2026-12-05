@@ -10,7 +10,8 @@ RemainAfterExit=no
 User=guardian
 Group=guardian
 WorkingDirectory=/opt/guardian
-EnvironmentFile=/etc/guardian/guardian.env
+EnvironmentFile=/etc/guardian/guardian-common.env
+EnvironmentFile=/etc/guardian/guardian-migrate.env
 Environment=NODE_ENV=production
 ExecStart=/usr/local/bin/pnpm db:migrate
 TimeoutStartSec=300

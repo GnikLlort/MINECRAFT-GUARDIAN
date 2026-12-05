@@ -31,11 +31,21 @@ import {
 } from "@guardian/database";
 import { EntitlementService } from "@guardian/permissions";
 import { isDue, type MinecraftMonitor } from "@guardian/minecraft";
-import { pruneNotificationDeliveries, type NotificationDispatcher, type NotificationService } from "@guardian/notifications";
+import {
+  pruneNotificationDeliveries,
+  type NotificationDispatcher,
+  type NotificationService,
+} from "@guardian/notifications";
 import type { VerificationService } from "@guardian/security";
 import { NotFoundError, type DiscordGateway, type Logger } from "@guardian/shared";
 import { eq, inArray } from "drizzle-orm";
-import { PAYLOADS, QUEUE, type BackupCreatePayload, type MinecraftCheckPayload, type QueueName } from "./queues.js";
+import {
+  PAYLOADS,
+  QUEUE,
+  type BackupCreatePayload,
+  type MinecraftCheckPayload,
+  type QueueName,
+} from "./queues.js";
 
 const DAY_MS = 86_400_000;
 const SYSTEM_ACTOR = "system:worker";
@@ -60,7 +70,11 @@ export interface JobDependencies {
   engagement: EngagementService;
   backup: { key: Buffer; directory: string; retentionDays: number };
   /** Sends a job to a queue. Returns the job id, or null when deduplicated. */
-  enqueue: (queue: QueueName, payload: Record<string, unknown>, options?: EnqueueOptions) => Promise<string | null>;
+  enqueue: (
+    queue: QueueName,
+    payload: Record<string, unknown>,
+    options?: EnqueueOptions,
+  ) => Promise<string | null>;
   now?: () => Date;
 }
 
@@ -80,7 +94,14 @@ async function forEachTenant(
   let failed = 0;
   for (const tenant of tenants) {
     try {
-      await runWithTenant({ tenantId: tenant.id, guildId: tenant.guildId }, () => fn(tenant));
+      await runWithTenant(
+        {
+          tenantId: tenant.id,
+          guildId: tenant.guildId,
+          actor: { id: SYSTEM_ACTOR, type: "service", purpose: "worker" },
+        },
+        () => fn(tenant),
+      );
     } catch (error) {
       failed += 1;
       deps.logger.error({ err: error, tenantId: tenant.id }, "tenant job failed");
@@ -157,14 +178,21 @@ export async function runMinecraftCheck(
       : await getServerTenantScope(deps.db, payload.serverId);
   if (!scope) return { serverId: payload.serverId, skipped: true };
   const tenant = await getTenantById(deps.db, scope.tenantId);
-  if (!tenant || tenant.guildId !== scope.guildId || !(await new EntitlementService(deps.db).hasFeature(tenant.id, "minecraft.monitoring"))) {
+  if (
+    !tenant ||
+    tenant.guildId !== scope.guildId ||
+    !(await new EntitlementService(deps.db).hasFeature(tenant.id, "minecraft.monitoring"))
+  ) {
     return { serverId: payload.serverId, skipped: true };
   }
-  return runWithTenant(scope, async () => {
-    const outcome = await deps.monitor.checkServer(payload.serverId);
-    if (!outcome) return { serverId: payload.serverId, skipped: true };
-    return { serverId: payload.serverId, status: outcome.status, transition: outcome.transition };
-  });
+  return runWithTenant(
+    { ...scope, actor: { id: SYSTEM_ACTOR, type: "service", purpose: "worker" } },
+    async () => {
+      const outcome = await deps.monitor.checkServer(payload.serverId);
+      if (!outcome) return { serverId: payload.serverId, skipped: true };
+      return { serverId: payload.serverId, status: outcome.status, transition: outcome.transition };
+    },
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -187,13 +215,13 @@ export async function expirePunishments(deps: JobDependencies): Promise<Record<s
         );
         timeouts += 1;
       } else if (punishment.type === "ban") {
-        await tolerateMissing(() => deps.discord.unbanMember(punishment.targetDiscordId, "Guardian: ban expired"));
+        await tolerateMissing(() =>
+          deps.discord.unbanMember(punishment.targetDiscordId, "Guardian: ban expired"),
+        );
         bans += 1;
       }
       // "kick" and "quarantine" rows have nothing to lift on Discord.
-      if (
-        await endPunishment(deps.db, punishment.id, { status: "expired", endReason: "expired" })
-      ) {
+      if (await endPunishment(deps.db, punishment.id, { status: "expired", endReason: "expired" })) {
         ended += 1;
         await writeAuditLog(deps.db, {
           actorId: SYSTEM_ACTOR,
@@ -231,7 +259,13 @@ export async function expireSecurity(deps: JobDependencies): Promise<Record<stri
     for (const record of expired) {
       const reason = "Quarantine period ended";
       try {
-        if (await deps.verification.releaseQuarantine({ discordId: record.discordId, actorId: botUserId, reason })) {
+        if (
+          await deps.verification.releaseQuarantine({
+            discordId: record.discordId,
+            actorId: botUserId,
+            reason,
+          })
+        ) {
           released += 1;
         }
       } catch (error) {
@@ -394,8 +428,10 @@ export async function pruneData(deps: JobDependencies): Promise<Record<string, u
   const resolved = await new EntitlementService(deps.db).resolve(tenantId);
   const history = resolved.entitlements["minecraft.history_days"];
   // Disabled, unlimited, missing or invalid retention never causes deletion.
-  const historyDays = history.enabled && Number.isSafeInteger(history.limitValue) && (history.limitValue ?? 0) > 0
-    ? history.limitValue : null;
+  const historyDays =
+    history.enabled && Number.isSafeInteger(history.limitValue) && (history.limitValue ?? 0) > 0
+      ? history.limitValue
+      : null;
   const results = {
     notifications: await pruneNotificationDeliveries(
       deps.db,

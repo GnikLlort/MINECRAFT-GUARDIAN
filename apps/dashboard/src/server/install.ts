@@ -23,17 +23,10 @@ import {
   type Database,
   type TenantRow,
 } from "@guardian/database";
-import { hashToken } from "./auth.js";
+import { constantTimeEquals, hashToken } from "./auth.js";
 import { AppError, ForbiddenError, UnauthorizedError, type Logger } from "@guardian/shared";
 
 const DISCORD_ADMINISTRATOR = 1n << 3n;
-
-interface BotGuild {
-  id: string;
-  name: string;
-  iconUrl: string | null;
-  permissions: string;
-}
 
 export interface InstallResult {
   tenant: TenantRow;
@@ -74,11 +67,15 @@ export class TenantInstallService {
     authorizationUrl: string;
     stateHash: string;
   }> {
+    if (!/^\d{17,20}$/.test(input.discordUserId)) {
+      throw new UnauthorizedError("An authenticated Discord identity is required to install Guardian");
+    }
     const state = randomBytes(32).toString("base64url");
     await createOAuthState(this.options.db, {
       stateHash: hashToken(state),
       purpose: "bot_install",
       redirectPath: "/servers",
+      discordUserId: input.discordUserId,
       ipAddress: null,
       ttlMs: OAUTH_STATE_TTL_MS,
     });
@@ -112,20 +109,6 @@ export class TenantInstallService {
     return (await response.json()) as T;
   }
 
-  /** Guilds the bot is installed in, with the bot's permission bitfield. */
-  async listBotGuilds(): Promise<BotGuild[]> {
-    const raw =
-      await this.botRequest<{ id: string; name: string; icon?: string | null; permissions?: string }[]>(
-        "/users/@me/guilds",
-      );
-    return raw.map((guild) => ({
-      id: guild.id,
-      name: guild.name,
-      iconUrl: guild.icon ? `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png?size=64` : null,
-      permissions: guild.permissions ?? "0",
-    }));
-  }
-
   /** Re-validates one tenant against Discord. Used by the dashboard banner. */
   async refreshTenant(tenant: TenantRow): Promise<{
     installed: boolean;
@@ -135,7 +118,10 @@ export class TenantInstallService {
     // The bot's target guild is looked up directly. /users/@me/guilds is
     // an OAuth user endpoint and is not a reliable source of bot permissions.
     const rawGuild = await this.botRequest<{
-      id: string; name: string; icon?: string | null; owner_id: string;
+      id: string;
+      name: string;
+      icon?: string | null;
+      owner_id: string;
     }>(`/guilds/${tenant.guildId}`, true);
     if (!rawGuild) {
       const updated = await recordInstallation(this.options.db, tenant.id, { installed: false });
@@ -149,13 +135,20 @@ export class TenantInstallService {
       throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid bot identity data", { expose: false });
     }
     const [member, roles] = await Promise.all([
-      this.botRequest<{ user?: { id?: string }; roles: string[] }>(`/guilds/${tenant.guildId}/members/${bot.id}`),
+      this.botRequest<{ user?: { id?: string }; roles: string[] }>(
+        `/guilds/${tenant.guildId}/members/${bot.id}`,
+      ),
       this.botRequest<{ id: string; permissions: string }[]>(`/guilds/${tenant.guildId}/roles`),
     ]);
-    if (member?.user?.id !== bot.id ||
-        !Array.isArray(member.roles) || !member.roles.every((role) => typeof role === "string") ||
-        !Array.isArray(roles)) {
-      throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid bot membership data", { expose: false });
+    if (
+      member?.user?.id !== bot.id ||
+      !Array.isArray(member.roles) ||
+      !member.roles.every((role) => typeof role === "string") ||
+      !Array.isArray(roles)
+    ) {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid bot membership data", {
+        expose: false,
+      });
     }
     const assigned = new Set([tenant.guildId, ...member.roles]);
     const matching = roles.filter((role) => assigned.has(role.id));
@@ -176,7 +169,9 @@ export class TenantInstallService {
     const updated = await recordInstallation(this.options.db, tenant.id, {
       installed: true,
       name: rawGuild.name,
-      iconUrl: rawGuild.icon ? `https://cdn.discordapp.com/icons/${rawGuild.id}/${rawGuild.icon}.png?size=64` : null,
+      iconUrl: rawGuild.icon
+        ? `https://cdn.discordapp.com/icons/${rawGuild.id}/${rawGuild.icon}.png?size=64`
+        : null,
       permissions: permissions.toString(),
     });
     return { installed: true, missingPermissions: missing, tenant: updated };
@@ -198,7 +193,7 @@ export class TenantInstallService {
   /**
    * Finishes the install. `installerDiscordId` comes from the authenticated
    * session (never from the query string); `guildId` is verified against the
-   * bot's guild list before anything is written.
+   * bot-authenticated guild, bot membership and role data before writes.
    */
   async complete(input: {
     state: string;
@@ -211,38 +206,95 @@ export class TenantInstallService {
     if (typeof input.state !== "string" || input.state.length < 16) {
       throw new UnauthorizedError("Invalid install state");
     }
-    if (!input.cookieStateHash || hashToken(input.state) !== input.cookieStateHash) {
+    if (!input.cookieStateHash || !constantTimeEquals(hashToken(input.state), input.cookieStateHash)) {
       throw new ForbiddenError("The install request did not start in this browser");
     }
     const stateRow = await consumeOAuthState(this.options.db, hashToken(input.state));
-    if (!stateRow || stateRow.purpose !== "bot_install") {
+    if (!stateRow || stateRow.purpose !== "bot_install" || !stateRow.discordUserId) {
       throw new UnauthorizedError("Invalid or expired install state");
+    }
+    if (stateRow.discordUserId !== input.installerDiscordId) {
+      throw new ForbiddenError("The Discord account changed during installation; restart the install flow");
+    }
+    if (!/^\d{17,20}$/.test(input.installerDiscordId)) {
+      throw new UnauthorizedError("An authenticated Discord identity is required to finish installation");
     }
     if (!/^\d{17,20}$/.test(input.guildId)) {
       throw new AppError("VALIDATION", "Discord did not return a valid server id", { expose: true });
     }
 
-    const guilds = await this.listBotGuilds();
-    const guild = guilds.find((entry) => entry.id === input.guildId);
-    if (!guild) {
-      throw new AppError(
-        "NOT_FOUND",
-        "Guardian is not installed in that server yet. Add the bot first, then finish setup.",
-        { expose: true, details: { reason: "bot_not_installed" } },
-      );
-    }
-
-    // `owner_id` is only available from the guild object, not the guild list.
+    // Use only bot-authenticated guild endpoints. `/users/@me/guilds` is a
+    // user OAuth endpoint and must never be called with the bot token.
     const rawGuild = await this.botRequest<{
       id: string;
       name?: string;
       icon?: string | null;
       owner_id?: string;
-    }>(`/guilds/${input.guildId}`);
-    const ownerId =
-      typeof rawGuild.owner_id === "string" && /^\d{17,20}$/.test(rawGuild.owner_id)
-        ? rawGuild.owner_id
-        : null;
+    }>(`/guilds/${input.guildId}`, true);
+    if (!rawGuild) {
+      throw new AppError(
+        "NOT_FOUND",
+        "Guardian is not installed in that server. Add the bot first, then finish setup.",
+        { expose: true, details: { reason: "bot_not_installed" } },
+      );
+    }
+    if (
+      rawGuild.id !== input.guildId ||
+      typeof rawGuild.name !== "string" ||
+      !/^\d{17,20}$/.test(rawGuild.owner_id ?? "")
+    ) {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid guild data", { expose: false });
+    }
+    const bot = await this.botRequest<{ id: string }>("/users/@me");
+    if (!/^\d{17,20}$/.test(bot?.id ?? "")) {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid bot identity data", { expose: false });
+    }
+    const member = await this.botRequest<{ user?: { id?: string }; roles: string[] }>(
+      `/guilds/${input.guildId}/members/${bot.id}`,
+      true,
+    );
+    if (
+      !member ||
+      member.user?.id !== bot.id ||
+      !Array.isArray(member.roles) ||
+      !member.roles.every((roleId) => typeof roleId === "string")
+    ) {
+      throw new AppError(
+        "NOT_FOUND",
+        "Guardian is not installed in that server. Add the bot first, then finish setup.",
+        { expose: true, details: { reason: "bot_not_installed" } },
+      );
+    }
+    const roles = await this.botRequest<{ id: string; permissions: string }[]>(
+      `/guilds/${input.guildId}/roles`,
+    );
+    if (!Array.isArray(roles)) {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid guild roles", { expose: false });
+    }
+    const assigned = new Set([input.guildId, ...member.roles]);
+    const matching = roles.filter((role) => assigned.has(role.id));
+    if ([...assigned].some((id) => !matching.some((role) => role.id === id))) {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned incomplete guild roles", { expose: false });
+    }
+    let permissionBits = 0n;
+    try {
+      for (const role of matching) {
+        if (typeof role.permissions !== "string" || !/^\d+$/.test(role.permissions)) throw new Error();
+        permissionBits |= BigInt(role.permissions);
+      }
+    } catch {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid guild permissions", { expose: false });
+    }
+    if (rawGuild.owner_id === bot.id) permissionBits |= DISCORD_ADMINISTRATOR;
+    const guild = {
+      id: rawGuild.id,
+      name: rawGuild.name,
+      iconUrl: rawGuild.icon
+        ? `https://cdn.discordapp.com/icons/${rawGuild.id}/${rawGuild.icon}.png?size=64`
+        : null,
+      permissions: permissionBits.toString(),
+    };
+    const ownerId = rawGuild.owner_id;
     const missing = this.missingPermissions(guild.permissions);
 
     const existing = await getTenantByGuildId(this.options.db, input.guildId);
@@ -277,24 +329,10 @@ export class TenantInstallService {
         });
       }
     }
-    if (input.installerDiscordId !== ownerId) {
-      const installerMembership = await getTenantMember(
-        this.options.db,
-        finalTenant.id,
-        input.installerDiscordId,
-      );
-      if (!installerMembership) {
-        await upsertTenantMember(this.options.db, {
-          tenantId: finalTenant.id,
-          discordId: input.installerDiscordId,
-          role: "TENANT_ADMIN",
-          source: "discord_permission",
-          grantedBy: "discord",
-          reason: "Installed Guardian in this server",
-          verified: true,
-        });
-      }
-    }
+    // The bot-install callback does not authenticate the Discord account that
+    // approved the bot consent screen. Do not grant the initiating dashboard
+    // user tenant privileges merely because they completed this callback.
+    // The actual guild owner above is derived from the bot-authenticated guild.
 
     // Every tenant starts on a plan; the plan is chosen by the database, never
     // hardcoded in the install flow.

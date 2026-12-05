@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull, lt } from "drizzle-orm";
+import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import type { DbExecutor } from "../client.js";
 import { oauthStates } from "../schema/core.js";
 
@@ -8,6 +8,8 @@ export interface CreateOAuthStateInput {
   stateHash: string;
   purpose: "dashboard_login" | "verification" | "bot_install" | "guild_sync";
   redirectPath?: string | null;
+  /** Bound identity for flows such as bot installation. */
+  discordUserId?: string | null;
   verificationSessionId?: string | null;
   ipAddress?: string | null;
   ttlMs: number;
@@ -20,6 +22,7 @@ export async function createOAuthState(db: DbExecutor, input: CreateOAuthStateIn
       stateHash: input.stateHash,
       purpose: input.purpose,
       redirectPath: input.redirectPath ?? null,
+      discordUserId: input.discordUserId ?? null,
       verificationSessionId: input.verificationSessionId ?? null,
       ipAddress: input.ipAddress ?? null,
       expiresAt: new Date(Date.now() + input.ttlMs),
@@ -43,7 +46,13 @@ export async function findOAuthState(
   const rows = await db
     .select()
     .from(oauthStates)
-    .where(and(eq(oauthStates.stateHash, stateHash), isNull(oauthStates.consumedAt), gt(oauthStates.expiresAt, now)))
+    .where(
+      and(
+        eq(oauthStates.stateHash, stateHash),
+        isNull(oauthStates.consumedAt),
+        gt(oauthStates.expiresAt, now),
+      ),
+    )
     .limit(1);
   return rows[0] ?? null;
 }
@@ -56,15 +65,19 @@ export async function consumeOAuthState(
   const rows = await db
     .update(oauthStates)
     .set({ consumedAt: now })
-    .where(and(eq(oauthStates.stateHash, stateHash), isNull(oauthStates.consumedAt), gt(oauthStates.expiresAt, now)))
+    .where(
+      and(
+        eq(oauthStates.stateHash, stateHash),
+        isNull(oauthStates.consumedAt),
+        gt(oauthStates.expiresAt, now),
+      ),
+    )
     .returning();
   return rows[0] ?? null;
 }
 
 export async function pruneExpiredOAuthStates(db: DbExecutor): Promise<number> {
-  const rows = await db
-    .delete(oauthStates)
-    .where(lt(oauthStates.expiresAt, new Date(Date.now() - 3600_000)))
-    .returning({ id: oauthStates.id });
-  return rows.length;
+  const result = await db.execute(sql`SELECT guardian_private.prune_expired_oauth_states() AS deleted`);
+  const rows = (result as unknown as { rows?: Array<{ deleted: number | string }> }).rows ?? [];
+  return Number(rows[0]?.deleted ?? 0);
 }

@@ -31,7 +31,8 @@ export function caseEmbed(row: ModerationCaseRow, title = "Moderation case"): Re
     { name: "Action", value: row.action, inline: true },
     { name: "Reason", value: truncate(row.reason, 1024) },
   ];
-  if (row.durationSeconds) fields.push({ name: "Duration", value: formatDuration(row.durationSeconds), inline: true });
+  if (row.durationSeconds)
+    fields.push({ name: "Duration", value: formatDuration(row.durationSeconds), inline: true });
   if (row.expiresAt) fields.push({ name: "Expires", value: relativeTime(row.expiresAt), inline: true });
   if (row.appealStatus !== "none") fields.push({ name: "Appeal", value: row.appealStatus, inline: true });
   return buildEmbed({
@@ -52,6 +53,7 @@ export const moderationCommand: CommandDefinition = {
       name: "warn",
       description: "Warn a member",
       permission: "moderation.warn",
+      feature: "moderation.basic",
       options: [
         user("user", "Member to warn"),
         text("reason", "Why the member is being warned", { minLength: 3, maxLength: 500 }),
@@ -63,7 +65,11 @@ export const moderationCommand: CommandDefinition = {
             { name: "severe", value: "severe" },
           ],
         }),
-        integer("points", "Warning points (default depends on severity)", { required: false, minValue: 1, maxValue: 10 }),
+        integer("points", "Warning points (default depends on severity)", {
+          required: false,
+          minValue: 1,
+          maxValue: 10,
+        }),
       ],
       schema: targetAndReason.extend({
         severity: z.enum(["minor", "moderate", "severe"]).optional(),
@@ -86,6 +92,7 @@ export const moderationCommand: CommandDefinition = {
       name: "timeout",
       description: "Time a member out",
       permission: "moderation.timeout",
+      feature: "moderation.basic",
       options: [
         user("user", "Member to time out"),
         text("duration", "How long, for example 10m, 2h or 1d12h", { minLength: 2, maxLength: 32 }),
@@ -106,7 +113,11 @@ export const moderationCommand: CommandDefinition = {
       name: "untimeout",
       description: "Lift a member's timeout",
       permission: "moderation.timeout",
-      options: [user("user", "Member to release"), text("reason", "Why the timeout is being lifted", { minLength: 3, maxLength: 500 })],
+      feature: "moderation.basic",
+      options: [
+        user("user", "Member to release"),
+        text("reason", "Why the timeout is being lifted", { minLength: 3, maxLength: 500 }),
+      ],
       schema: targetAndReason,
       execute: async (ctx, input, io) => {
         const moderationCase = await ctx.moderation.untimeout({
@@ -121,7 +132,11 @@ export const moderationCommand: CommandDefinition = {
       name: "kick",
       description: "Kick a member from the server",
       permission: "moderation.kick",
-      options: [user("user", "Member to kick"), text("reason", "Why the member is being kicked", { minLength: 3, maxLength: 500 })],
+      feature: "moderation.basic",
+      options: [
+        user("user", "Member to kick"),
+        text("reason", "Why the member is being kicked", { minLength: 3, maxLength: 500 }),
+      ],
       schema: targetAndReason,
       execute: async (ctx, input, io) => {
         const moderationCase = await ctx.moderation.kick({
@@ -136,6 +151,7 @@ export const moderationCommand: CommandDefinition = {
       name: "ban",
       description: "Ban a member from the server",
       permission: "moderation.ban",
+      feature: "moderation.basic",
       options: [
         user("user", "Member to ban"),
         text("reason", "Why the member is being banned", { minLength: 3, maxLength: 500 }),
@@ -160,7 +176,11 @@ export const moderationCommand: CommandDefinition = {
       name: "unban",
       description: "Lift a ban",
       permission: "moderation.ban",
-      options: [user("user", "Member to unban"), text("reason", "Why the ban is being lifted", { minLength: 3, maxLength: 500 })],
+      feature: "moderation.basic",
+      options: [
+        user("user", "Member to unban"),
+        text("reason", "Why the ban is being lifted", { minLength: 3, maxLength: 500 }),
+      ],
       schema: targetAndReason,
       execute: async (ctx, input, io) => {
         const moderationCase = await ctx.moderation.unban({
@@ -175,10 +195,15 @@ export const moderationCommand: CommandDefinition = {
       name: "purge",
       description: "Bulk-delete recent messages in this channel",
       permission: "moderation.manage_cases",
+      feature: "moderation.advanced",
       options: [
         integer("count", "How many messages to delete (1-100)", { minValue: 1, maxValue: 100 }),
         user("user", "Only delete messages from this member", false),
-        text("reason", "Why the messages are being deleted", { required: false, minLength: 3, maxLength: 500 }),
+        text("reason", "Why the messages are being deleted", {
+          required: false,
+          minLength: 3,
+          maxLength: 500,
+        }),
       ],
       schema: z.object({
         count: z.number().int().min(1).max(100),
@@ -221,6 +246,7 @@ export const moderationCommand: CommandDefinition = {
       name: "case",
       description: "Show one moderation case",
       permission: "moderation.view",
+      feature: "moderation.basic",
       options: [integer("number", "Case number", { minValue: 1 })],
       schema: z.object({ number: z.number().int().min(1) }),
       execute: async (ctx, input, io) => {
@@ -232,7 +258,11 @@ export const moderationCommand: CommandDefinition = {
       name: "cases",
       description: "List a member's moderation cases",
       permission: "moderation.view",
-      options: [user("user", "Member"), integer("page", "Page number", { required: false, minValue: 1, maxValue: 1000 })],
+      feature: "moderation.basic",
+      options: [
+        user("user", "Member"),
+        integer("page", "Page number", { required: false, minValue: 1, maxValue: 1000 }),
+      ],
       schema: z.object({ user: snowflake, page: z.number().int().min(1).max(1000).optional() }),
       execute: async (ctx, input, io) => {
         const page = input.page ?? 1;
@@ -245,7 +275,10 @@ export const moderationCommand: CommandDefinition = {
           items.length === 0
             ? "No cases."
             : items
-                .map((row) => `**#${row.caseNumber}** ${row.action} - ${truncate(row.reason, 60)} (${relativeTime(row.createdAt)})`)
+                .map(
+                  (row) =>
+                    `**#${row.caseNumber}** ${row.action} - ${truncate(row.reason, 60)} (${relativeTime(row.createdAt)})`,
+                )
                 .join("\n");
         await io.reply({
           embeds: [
@@ -263,6 +296,7 @@ export const moderationCommand: CommandDefinition = {
       name: "case-reason",
       description: "Correct the reason of a case",
       permission: "moderation.manage_cases",
+      feature: "moderation.advanced",
       options: [
         integer("number", "Case number", { minValue: 1 }),
         text("reason", "The corrected reason", { minLength: 3, maxLength: 500 }),
@@ -282,6 +316,7 @@ export const moderationCommand: CommandDefinition = {
       name: "case-delete",
       description: "Soft-delete a case",
       permission: "moderation.manage_cases",
+      feature: "moderation.advanced",
       options: [
         integer("number", "Case number", { minValue: 1 }),
         text("reason", "Why the case is being deleted", { minLength: 3, maxLength: 500 }),
@@ -289,7 +324,11 @@ export const moderationCommand: CommandDefinition = {
       schema: z.object({ number: z.number().int().min(1), reason: reasonSchema }),
       execute: async (ctx, input, io) => {
         const { moderationCase } = await ctx.moderation.getCaseByNumber(input.number);
-        await ctx.moderation.deleteCase({ caseId: moderationCase.id, actorId: io.actorId, reason: input.reason });
+        await ctx.moderation.deleteCase({
+          caseId: moderationCase.id,
+          actorId: io.actorId,
+          reason: input.reason,
+        });
         await io.reply({
           embeds: [
             buildEmbed({
@@ -305,6 +344,7 @@ export const moderationCommand: CommandDefinition = {
       name: "warnings",
       description: "List a member's warnings",
       permission: "moderation.view",
+      feature: "moderation.basic",
       options: [user("user", "Member")],
       schema: z.object({ user: snowflake }),
       execute: async (ctx, input, io) => {
@@ -338,6 +378,7 @@ export const moderationCommand: CommandDefinition = {
       name: "warning-remove",
       description: "Remove an active warning",
       permission: "moderation.manage_cases",
+      feature: "moderation.advanced",
       options: [
         text("id", "Warning ID", { minLength: 36, maxLength: 36 }),
         text("reason", "Why the warning is being removed", { minLength: 3, maxLength: 500 }),
@@ -364,6 +405,7 @@ export const moderationCommand: CommandDefinition = {
       name: "appeals",
       description: "List pending appeals",
       permission: "moderation.manage_appeals",
+      feature: "moderation.advanced",
       options: [integer("page", "Page number", { required: false, minValue: 1, maxValue: 1000 })],
       schema: z.object({ page: z.number().int().min(1).max(1000).optional() }),
       execute: async (ctx, input, io) => {
@@ -394,6 +436,7 @@ export const moderationCommand: CommandDefinition = {
       name: "appeal-review",
       description: "Approve or deny an appeal",
       permission: "moderation.manage_appeals",
+      feature: "moderation.advanced",
       options: [
         text("id", "Appeal ID", { minLength: 36, maxLength: 36 }),
         text("decision", "Decision", {
@@ -418,3 +461,5 @@ export const moderationCommand: CommandDefinition = {
   ],
 };
 
+/** Full-name alias for the historical /mod command. */
+export const moderationAliasCommand: CommandDefinition = { ...moderationCommand, name: "moderation" };

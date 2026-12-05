@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { ensureTenant, getTenantById, type Database } from "@guardian/database";
+import { ensureTenant, getTenantById, getTenantMember, type Database } from "@guardian/database";
 import { createLogger } from "@guardian/shared";
 import {
   DISCORD_BOT_REQUIRED_PERMISSIONS,
@@ -116,5 +116,96 @@ describe("Discord installation status refresh", () => {
     };
     await expect(service(fetchImpl).refreshTenant(afterMissing)).rejects.toThrow();
     expect((await getTenantById(db, TEST_TENANT_ID))?.botInstalled).toBe(false);
+  });
+});
+
+describe("Discord bot installation completion", () => {
+  const installer = "900000000000000008";
+  const targetGuild = "900000000000000009";
+  const guildOwner = "900000000000000010";
+
+  async function started() {
+    return service(async () => response({})).begin({ discordUserId: installer, guildId: targetGuild });
+  }
+
+  it("binds state to the initiating Discord user and rejects an account switch", async () => {
+    const flow = await started();
+    await expect(
+      service(async () => {
+        throw new Error("Discord must not be called for a switched account");
+      }).complete({
+        state: flow.state,
+        guildId: targetGuild,
+        installerDiscordId: "900000000000000011",
+        cookieStateHash: flow.stateHash,
+      }),
+    ).rejects.toThrow(/account changed/);
+  });
+
+  it("verifies guild and bot membership with bot-authenticated endpoints, never user guilds", async () => {
+    const flow = await started();
+    const paths: string[] = [];
+    const allPermissions = discordBotPermissionsBitfield().toString();
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname.replace("/api/v10", "");
+      paths.push(path);
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bot test-token");
+      if (path === `/guilds/${targetGuild}`) {
+        return response({ id: targetGuild, name: "Install Test", owner_id: guildOwner, icon: null });
+      }
+      if (path === "/users/@me") return response({ id: bot });
+      if (path === `/guilds/${targetGuild}/members/${bot}`)
+        return response({ user: { id: bot }, roles: [role] });
+      if (path === `/guilds/${targetGuild}/roles`) {
+        return response([
+          { id: targetGuild, permissions: "0" },
+          { id: role, permissions: allPermissions },
+        ]);
+      }
+      throw new Error(`unexpected request ${path}`);
+    };
+
+    const result = await service(fetchImpl).complete({
+      state: flow.state,
+      guildId: targetGuild,
+      installerDiscordId: installer,
+      cookieStateHash: flow.stateHash,
+    });
+    expect(result.created).toBe(true);
+    expect(result.tenant).toMatchObject({ guildId: targetGuild, guildOwnerDiscordId: guildOwner });
+    expect(await getTenantMember(db, result.tenant.id, guildOwner)).toMatchObject({ role: "TENANT_OWNER" });
+    expect(await getTenantMember(db, result.tenant.id, installer)).toBeNull();
+    expect(result.missingPermissions).toEqual([]);
+    expect(paths).not.toContain("/users/@me/guilds");
+    expect(paths).toEqual([
+      `/guilds/${targetGuild}`,
+      "/users/@me",
+      `/guilds/${targetGuild}/members/${bot}`,
+      `/guilds/${targetGuild}/roles`,
+    ]);
+    await expect(
+      service(fetchImpl).complete({
+        state: flow.state,
+        guildId: targetGuild,
+        installerDiscordId: installer,
+        cookieStateHash: flow.stateHash,
+      }),
+    ).rejects.toThrow(/state/i);
+  });
+
+  it("does not provision a tenant when the bot is absent from the selected guild", async () => {
+    const flow = await started();
+    const before = await testDb.handle.pool.query<{ count: string }>("SELECT count(*) FROM tenants");
+    const result = await service(async () => response({ message: "unknown guild" }, 404))
+      .complete({
+        state: flow.state,
+        guildId: targetGuild,
+        installerDiscordId: installer,
+        cookieStateHash: flow.stateHash,
+      })
+      .catch((error: unknown) => error);
+    expect(result).toMatchObject({ code: "NOT_FOUND" });
+    const after = await testDb.handle.pool.query<{ count: string }>("SELECT count(*) FROM tenants");
+    expect(after.rows[0]?.count).toBe(before.rows[0]?.count);
   });
 });

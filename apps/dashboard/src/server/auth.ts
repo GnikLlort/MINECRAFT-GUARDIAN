@@ -10,15 +10,14 @@ import {
   isLegacySingleTenant,
   listTenants as listAllTenants,
   getUserByDiscordId,
+  insertDiscordGuildOwnerMembership,
   listActiveSessionsForDiscordId,
   listTenantMembershipsForUser,
   markUserLogin,
   revokeSession,
   revokeSessionsForDiscordId,
   setSessionTenant,
-  updateTenant,
   upsertDiscordUser,
-  upsertTenantMember,
   writeAuditLog,
   type AppRole,
   type Database,
@@ -418,23 +417,15 @@ export class AuthService {
     for (const guild of guilds) {
       const tenant = await getTenantByGuildId(this.options.db, guild.id);
       if (!tenant || tenant.status === "deleted") continue;
-      if (tenant.name !== guild.name || tenant.iconUrl !== guild.iconUrl) {
-        await updateTenant(this.options.db, tenant.id, { name: guild.name, iconUrl: guild.iconUrl });
-      }
+      // Login is pre-tenant and uses the restricted identity connection. Do not
+      // mutate tenant catalog/profile data here; tenant profile refresh belongs
+      // to the tenant-scoped installation flow.
       const eligible =
         guild.owner || (tenant.guildOwnerDiscordId === discordId && hasManageGuild(guild.permissions));
       if (!eligible) continue;
       const existing = await getTenantMember(this.options.db, tenant.id, discordId);
       if (existing) continue;
-      await upsertTenantMember(this.options.db, {
-        tenantId: tenant.id,
-        discordId,
-        role: "TENANT_OWNER",
-        source: "discord_permission",
-        grantedBy: "discord",
-        reason: "Discord guild ownership",
-        verified: true,
-      });
+      await insertDiscordGuildOwnerMembership(this.options.db, tenant.id, discordId);
     }
   }
 

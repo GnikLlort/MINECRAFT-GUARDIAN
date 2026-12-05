@@ -1,8 +1,16 @@
 import { AppError, RateLimitError, ValidationError, type Logger } from "@guardian/shared";
 import { PERMISSION_LABELS } from "@guardian/permissions";
+import { requireTenantId } from "@guardian/database";
 import { z } from "zod";
 import type { BotContext } from "./context.js";
-import { COMMAND_DEFINITIONS, resolveLeaf, type CommandDefinition, type CommandIO, type OptionValues, type Reply } from "./commands/index.js";
+import {
+  COMMAND_DEFINITIONS,
+  resolveLeaf,
+  type CommandDefinition,
+  type CommandIO,
+  type OptionValues,
+  type Reply,
+} from "./commands/index.js";
 
 export interface CommandInvocation {
   commandName: string;
@@ -23,7 +31,9 @@ export function describeError(error: unknown): string {
     return `${error.message}. Try again in ${error.retryAfterSeconds} second(s).`;
   }
   if (error instanceof ValidationError) {
-    const issues = z.array(z.object({ path: z.array(z.union([z.string(), z.number()])), message: z.string() })).safeParse(error.details);
+    const issues = z
+      .array(z.object({ path: z.array(z.union([z.string(), z.number()])), message: z.string() }))
+      .safeParse(error.details);
     if (issues.success && issues.data.length > 0) {
       const text = issues.data
         .slice(0, 5)
@@ -57,7 +67,10 @@ export class CommandRouter {
       return "unknown";
     }
     if (invocation.guildId !== this.ctx.guildId) {
-      await this.safeReply(invocation, { content: "This bot is not configured for this server.", ephemeral: true });
+      await this.safeReply(invocation, {
+        content: "This bot is not configured for this server.",
+        ephemeral: true,
+      });
       return "handled";
     }
 
@@ -72,6 +85,10 @@ export class CommandRouter {
           content: `You need the **${PERMISSION_LABELS[leaf.permission]}** permission to use this command.`,
         });
         return "handled";
+      }
+      if (leaf.feature) {
+        const tenantId = await requireTenantId(this.ctx.db);
+        await this.ctx.entitlements.assertFeature(tenantId, leaf.feature);
       }
       const input = leaf.parse(invocation.values);
       await leaf.execute(this.ctx, input, io);
@@ -95,7 +112,10 @@ export class CommandRouter {
       await invocation.reply(payload);
     } catch (error) {
       // The interaction may have expired; there is nothing left to tell the user.
-      this.ctx.logger.warn({ err: error, command: invocation.commandName, userId: invocation.userId }, "command reply failed");
+      this.ctx.logger.warn(
+        { err: error, command: invocation.commandName, userId: invocation.userId },
+        "command reply failed",
+      );
     }
   }
 }

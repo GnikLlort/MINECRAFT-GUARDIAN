@@ -4,7 +4,9 @@ import {
   CSRF_HEADER_NAME,
   SESSION_COOKIE_NAME,
   VERIFY_COOKIE_NAME,
+  loadBotConfig,
   loadDashboardConfig,
+  loadWorkerConfig,
 } from "@guardian/config";
 import { AppError } from "@guardian/shared";
 import {
@@ -190,6 +192,13 @@ describe("loadDashboardConfig", () => {
     NODE_ENV: "production",
     APP_URL: "https://guardian.example.com",
     DATABASE_URL: "postgres://guardian:secret@localhost:5432/guardian",
+    APP_DATABASE_URL: "postgres://guardian_app:secret@localhost:5432/guardian",
+    AUTH_DATABASE_URL: "postgres://guardian_auth:secret@localhost:5432/guardian",
+    BOT_DATABASE_URL: "postgres://guardian_bot:secret@localhost:5432/guardian",
+    WORKER_DATABASE_URL: "postgres://guardian_worker:secret@localhost:5432/guardian",
+    MIGRATION_DATABASE_URL: "postgres://guardian_migrator:secret@localhost:5432/guardian",
+    TENANT_CONTEXT_SIGNING_KEY: Buffer.alloc(32, 9).toString("base64"),
+    TENANT_CONTEXT_KEY_ID: "current",
     DISCORD_GUILD_ID: "900000000000000001",
     OWNER_DISCORD_ID: "100000000000000001",
     DISCORD_CLIENT_ID: "123456789012345678",
@@ -219,6 +228,29 @@ describe("loadDashboardConfig", () => {
   it("refuses to start without a backup key", () => {
     const { BACKUP_ENCRYPTION_KEY: _omitted, ...env } = base;
     expect(() => loadDashboardConfig(env)).toThrow(/BACKUP_ENCRYPTION_KEY/);
+  });
+
+  it("requires a dedicated authentication database login in production", () => {
+    const { AUTH_DATABASE_URL: _omitted, ...withoutAuthUrl } = base;
+    expect(() => loadDashboardConfig(withoutAuthUrl)).toThrow(/AUTH_DATABASE_URL/);
+    expect(() =>
+      loadDashboardConfig({
+        ...base,
+        AUTH_DATABASE_URL: "postgres://guardian_app:secret@localhost:5432/guardian",
+      }),
+    ).toThrow(/directly as guardian_auth/);
+  });
+
+  it("requires each runtime service URL to use its restricted direct login", () => {
+    expect(() =>
+      loadBotConfig({ ...base, BOT_DATABASE_URL: "postgres://guardian_app:secret@localhost:5432/guardian" }),
+    ).toThrow(/directly as guardian_bot/);
+    expect(() =>
+      loadWorkerConfig({
+        ...base,
+        WORKER_DATABASE_URL: "postgres://guardian_app:secret@localhost:5432/guardian",
+      }),
+    ).toThrow(/directly as guardian_worker/);
   });
 
   it("still refuses the development bypass in production", () => {

@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull, lt, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import type { DbExecutor } from "../client.js";
 import { dashboardSessions } from "../schema/core.js";
 
@@ -84,7 +84,11 @@ export async function revokeSession(db: DbExecutor, sessionId: string, reason: s
   return rows.length > 0;
 }
 
-export async function revokeSessionsForDiscordId(db: DbExecutor, discordId: string, reason: string): Promise<number> {
+export async function revokeSessionsForDiscordId(
+  db: DbExecutor,
+  discordId: string,
+  reason: string,
+): Promise<number> {
   const rows = await db
     .update(dashboardSessions)
     .set({ revokedAt: new Date(), revokedReason: reason })
@@ -93,7 +97,10 @@ export async function revokeSessionsForDiscordId(db: DbExecutor, discordId: stri
   return rows.length;
 }
 
-export async function listActiveSessionsForDiscordId(db: DbExecutor, discordId: string): Promise<SessionRow[]> {
+export async function listActiveSessionsForDiscordId(
+  db: DbExecutor,
+  discordId: string,
+): Promise<SessionRow[]> {
   return db
     .select()
     .from(dashboardSessions)
@@ -106,13 +113,11 @@ export async function listActiveSessionsForDiscordId(db: DbExecutor, discordId: 
     );
 }
 
-/** Deletes sessions that expired more than `graceMs` ago. */
-export async function pruneExpiredSessions(db: DbExecutor, graceMs = 7 * 24 * 3600_000): Promise<number> {
-  const rows = await db
-    .delete(dashboardSessions)
-    .where(lt(dashboardSessions.expiresAt, new Date(Date.now() - graceMs)))
-    .returning({ id: dashboardSessions.id });
-  return rows.length;
+/** Prunes sessions only through the database-owned fixed seven-day retention capability. */
+export async function pruneExpiredSessions(db: DbExecutor): Promise<number> {
+  const result = await db.execute(sql`SELECT guardian_private.prune_expired_dashboard_sessions() AS deleted`);
+  const rows = (result as unknown as { rows?: Array<{ deleted: number | string }> }).rows ?? [];
+  return Number(rows[0]?.deleted ?? 0);
 }
 
 export async function countActiveSessions(db: DbExecutor): Promise<number> {

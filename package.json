@@ -26,6 +26,8 @@
     "db:generate": "pnpm --filter @guardian/database db:generate",
     "db:migrate": "tsx scripts/migrate.ts",
     "db:status": "tsx scripts/migrate.ts --status",
+    "db:security-preflight": "tsx scripts/security/check-runtime-role.ts",
+    "db:security-provision-roles": "tsx scripts/security/provision-database-roles.ts",
     "bootstrap": "tsx scripts/bootstrap.ts",
     "owner:status": "tsx scripts/owner.ts status",
     "owner:sync": "tsx scripts/owner.ts sync",

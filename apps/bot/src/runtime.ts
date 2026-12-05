@@ -69,21 +69,23 @@ export class BotRuntime {
 
     // Built inside the tenant scope: loading settings and security config is
     // tenant-scoped work.
-    const ctx = await runWithTenant({ tenantId: tenant.id, guildId }, () =>
-      createBotContext({
-        db: this.options.db,
-        discord: this.options.discord,
-        logger: this.options.logger,
-        guildId,
-        ownerDiscordId: this.options.ownerDiscordId,
-        publicBaseUrl: this.options.publicBaseUrl,
-        expectedHostname: this.options.expectedHostname,
-        // The bot never validates a CAPTCHA; that happens on the dashboard.
-        turnstileSecretKey: "",
-        botUserId: this.options.botUserId,
-        messageContentIntent: this.options.messageContentIntent,
-        ping: this.options.ping,
-      }),
+    const ctx = await runWithTenant(
+      { tenantId: tenant.id, guildId, actor: { id: "service:bot", type: "service", purpose: "bot" } },
+      () =>
+        createBotContext({
+          db: this.options.db,
+          discord: this.options.discord,
+          logger: this.options.logger,
+          guildId,
+          ownerDiscordId: this.options.ownerDiscordId,
+          publicBaseUrl: this.options.publicBaseUrl,
+          expectedHostname: this.options.expectedHostname,
+          // The bot never validates a CAPTCHA; that happens on the dashboard.
+          turnstileSecretKey: "",
+          botUserId: this.options.botUserId,
+          messageContentIntent: this.options.messageContentIntent,
+          ping: this.options.ping,
+        }),
     );
     const runtime: TenantRuntime = {
       tenant,
@@ -102,7 +104,10 @@ export class BotRuntime {
       this.options.logger.warn({ guildId }, "ignoring event for a server without an active tenant");
       return false;
     }
-    await runWithTenant({ tenantId: runtime.tenant.id, guildId }, () => fn(runtime));
+    await runWithTenant(
+      { tenantId: runtime.tenant.id, guildId, actor: { id: "service:bot", type: "service", purpose: "bot" } },
+      () => fn(runtime),
+    );
     return true;
   }
 
@@ -190,8 +195,15 @@ export class BotRuntime {
   /** Refreshes every cached context's security configuration. */
   async refreshAll(): Promise<void> {
     for (const [guildId, runtime] of this.contexts) {
-      await runWithTenant({ tenantId: runtime.tenant.id, guildId }, () => runtime.ctx.refreshConfig()).catch(
-        (error: unknown) => this.options.logger.warn({ err: error, guildId }, "tenant config refresh failed"),
+      await runWithTenant(
+        {
+          tenantId: runtime.tenant.id,
+          guildId,
+          actor: { id: "service:bot", type: "service", purpose: "bot" },
+        },
+        () => runtime.ctx.refreshConfig(),
+      ).catch((error: unknown) =>
+        this.options.logger.warn({ err: error, guildId }, "tenant config refresh failed"),
       );
     }
   }

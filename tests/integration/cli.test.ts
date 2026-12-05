@@ -131,7 +131,7 @@ describe("migrate CLI", () => {
 
   it("applies migrations idempotently", async () => {
     const result = await runMigrateCommand([], { env: env(), write: () => undefined });
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode, result.lines.join("\n")).toBe(0);
     expect(result.lines.join("\n")).toContain("Migrations applied.");
   });
 

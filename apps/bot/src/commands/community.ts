@@ -36,6 +36,7 @@ export const ticketCommand: CommandDefinition = {
       name: "open",
       description: "Open a support ticket",
       permission: null,
+      feature: "tickets.support",
       public: true,
       options: [
         text("type", "Type of ticket", {
@@ -51,7 +52,14 @@ export const ticketCommand: CommandDefinition = {
         text("subject", "Short summary of the issue", { minLength: 3, maxLength: 100 }),
       ],
       schema: z.object({
-        type: z.enum(["general", "technical", "player_report", "ban_appeal", "staff_application", "admin_support"]),
+        type: z.enum([
+          "general",
+          "technical",
+          "player_report",
+          "ban_appeal",
+          "staff_application",
+          "admin_support",
+        ]),
         subject: z.string().trim().min(3).max(100),
       }),
       execute: async (ctx, input, io) => {
@@ -67,7 +75,12 @@ export const ticketCommand: CommandDefinition = {
               title: `Ticket #${ticket.number} opened`,
               description: ticket.subject,
               color: EMBED_COLORS.success,
-              fields: [{ name: "Channel", value: ticket.channelId ? channelMention(ticket.channelId) : "not created" }],
+              fields: [
+                {
+                  name: "Channel",
+                  value: ticket.channelId ? channelMention(ticket.channelId) : "not created",
+                },
+              ],
             }),
           ],
         });
@@ -77,6 +90,7 @@ export const ticketCommand: CommandDefinition = {
       name: "claim",
       description: "Claim the ticket in this channel",
       permission: "tickets.manage",
+      feature: "tickets.support",
       options: [],
       schema: z.object({}),
       execute: async (ctx, _input, io) => {
@@ -97,7 +111,10 @@ export const ticketCommand: CommandDefinition = {
       name: "close",
       description: "Close the ticket in this channel",
       permission: null,
-      options: [text("reason", "Why the ticket is being closed", { required: false, minLength: 3, maxLength: 200 })],
+      feature: "tickets.support",
+      options: [
+        text("reason", "Why the ticket is being closed", { required: false, minLength: 3, maxLength: 200 }),
+      ],
       schema: z.object({ reason: reasonSchema.optional() }),
       execute: async (ctx, input, io) => {
         const ticket = await ticketInChannel(ctx, io.channelId);
@@ -121,6 +138,7 @@ export const ticketCommand: CommandDefinition = {
       name: "list",
       description: "List your open tickets",
       permission: null,
+      feature: "tickets.support",
       options: [],
       schema: z.object({}),
       execute: async (ctx, _input, io) => {
@@ -153,6 +171,7 @@ export const giveawayCommand: CommandDefinition = {
       name: "start",
       description: "Start a giveaway",
       permission: "community.manage",
+      feature: "community.advanced",
       options: [
         channel("channel", "Channel to post the giveaway in"),
         text("title", "Giveaway title", { minLength: 3, maxLength: 100 }),
@@ -198,6 +217,7 @@ export const giveawayCommand: CommandDefinition = {
       name: "enter",
       description: "Enter a giveaway",
       permission: null,
+      feature: "community.advanced",
       public: true,
       options: [text("id", "Giveaway ID", { minLength: 36, maxLength: 36 })],
       schema: z.object({ id: uuidSchema }),
@@ -218,6 +238,7 @@ export const giveawayCommand: CommandDefinition = {
       name: "list",
       description: "List open giveaways",
       permission: null,
+      feature: "community.advanced",
       options: [],
       schema: z.object({}),
       execute: async (ctx, _input, io) => {
@@ -241,6 +262,7 @@ export const giveawayCommand: CommandDefinition = {
       name: "end",
       description: "End a giveaway now and draw winners",
       permission: "community.manage",
+      feature: "community.advanced",
       options: [text("id", "Giveaway ID", { minLength: 36, maxLength: 36 })],
       schema: z.object({ id: uuidSchema }),
       execute: async (ctx, input, io) => {
@@ -266,6 +288,7 @@ export const giveawayCommand: CommandDefinition = {
       name: "cancel",
       description: "Cancel a giveaway without drawing winners",
       permission: "community.manage",
+      feature: "community.advanced",
       options: [text("id", "Giveaway ID", { minLength: 36, maxLength: 36 })],
       schema: z.object({ id: uuidSchema }),
       execute: async (ctx, input, io) => {
@@ -294,6 +317,7 @@ export const economyCommand: CommandDefinition = {
       name: "balance",
       description: "Show a balance",
       permission: null,
+      feature: "community.basic",
       public: true,
       options: [user("user", "Member (defaults to you)", false)],
       schema: z.object({ user: snowflake.optional() }),
@@ -320,6 +344,7 @@ export const economyCommand: CommandDefinition = {
       name: "daily",
       description: "Claim the daily reward",
       permission: null,
+      feature: "community.basic",
       public: true,
       options: [],
       schema: z.object({}),
@@ -341,6 +366,7 @@ export const economyCommand: CommandDefinition = {
       name: "weekly",
       description: "Claim the weekly reward",
       permission: null,
+      feature: "community.basic",
       public: true,
       options: [],
       schema: z.object({}),
@@ -362,6 +388,7 @@ export const economyCommand: CommandDefinition = {
       name: "transfer",
       description: "Send currency to another member",
       permission: null,
+      feature: "community.basic",
       public: true,
       options: [
         user("user", "Member to pay"),
@@ -394,6 +421,7 @@ export const economyCommand: CommandDefinition = {
       name: "shop",
       description: "List the items for sale",
       permission: null,
+      feature: "community.basic",
       options: [],
       schema: z.object({}),
       execute: async (ctx, _input, io) => {
@@ -426,6 +454,7 @@ export const economyCommand: CommandDefinition = {
       name: "buy",
       description: "Buy an item from the shop",
       permission: null,
+      feature: "community.basic",
       public: true,
       options: [text("id", "Item ID", { minLength: 36, maxLength: 36 })],
       schema: z.object({ id: uuidSchema }),
@@ -452,9 +481,13 @@ export const economyCommand: CommandDefinition = {
       name: "adjust",
       description: "Credit or debit a member's balance",
       permission: "community.manage",
+      feature: "community.basic",
       options: [
         user("user", "Member"),
-        integer("amount", "Positive to credit, negative to debit", { minValue: -MAX_TRANSFER, maxValue: MAX_TRANSFER }),
+        integer("amount", "Positive to credit, negative to debit", {
+          minValue: -MAX_TRANSFER,
+          maxValue: MAX_TRANSFER,
+        }),
         text("reason", "Why the balance is being changed", { minLength: 3, maxLength: 200 }),
       ],
       schema: z.object({
@@ -497,6 +530,7 @@ export const levelCommand: CommandDefinition = {
       name: "rank",
       description: "Show a member's level",
       permission: null,
+      feature: "community.basic",
       public: true,
       options: [user("user", "Member (defaults to you)", false)],
       schema: z.object({ user: snowflake.optional() }),
@@ -535,6 +569,7 @@ export const levelCommand: CommandDefinition = {
       name: "leaderboard",
       description: "Show the most active members",
       permission: null,
+      feature: "community.basic",
       public: true,
       options: [],
       schema: z.object({}),
@@ -544,7 +579,10 @@ export const levelCommand: CommandDefinition = {
           profiles.length === 0
             ? "Nobody has earned XP yet."
             : profiles
-                .map((profile, index) => `**${index + 1}.** ${userMention(profile.discordId)} - level ${profile.level} (${profile.xp} XP)`)
+                .map(
+                  (profile, index) =>
+                    `**${index + 1}.** ${userMention(profile.discordId)} - level ${profile.level} (${profile.xp} XP)`,
+                )
                 .join("\n");
         await io.reply({
           embeds: [buildEmbed({ title: "Leaderboard", description, color: EMBED_COLORS.info })],
