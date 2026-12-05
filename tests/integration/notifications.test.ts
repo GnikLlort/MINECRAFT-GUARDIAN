@@ -4,7 +4,7 @@ import { notificationDeliveries, type Database } from "@guardian/database";
 import { EMBED_COLORS, NotificationService, buildEmbed, channelMention, pruneNotificationDeliveries, userMention } from "@guardian/notifications";
 import { ExternalServiceError, createLogger } from "@guardian/shared";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
-import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
+import { createTestDatabase, TEST_TENANT_ID, type TestDatabase } from "../helpers/postgres.js";
 
 const OWNER = "100000000000000001";
 const GUILD = "900000000000000001";
@@ -137,10 +137,10 @@ describe("NotificationService.deliverPending", () => {
   it("retries only pending rows that are old enough and below the attempt limit", async () => {
     const old = new Date(Date.now() - 60_000);
     await db.insert(notificationDeliveries).values([
-      { dedupeKey: "old", kind: "k", channelId: CHANNEL, payload: { content: "old" }, createdAt: old },
-      { dedupeKey: "fresh", kind: "k", channelId: CHANNEL, payload: { content: "fresh" } },
-      { dedupeKey: "exhausted", kind: "k", channelId: CHANNEL, payload: { content: "exhausted" }, attempts: 5, createdAt: old },
-      { dedupeKey: "done", kind: "k", channelId: CHANNEL, payload: { content: "done" }, status: "sent", createdAt: old },
+      { tenantId: TEST_TENANT_ID, dedupeKey: "old", kind: "k", channelId: CHANNEL, payload: { content: "old" }, createdAt: old },
+      { tenantId: TEST_TENANT_ID, dedupeKey: "fresh", kind: "k", channelId: CHANNEL, payload: { content: "fresh" } },
+      { tenantId: TEST_TENANT_ID, dedupeKey: "exhausted", kind: "k", channelId: CHANNEL, payload: { content: "exhausted" }, attempts: 5, createdAt: old },
+      { tenantId: TEST_TENANT_ID, dedupeKey: "done", kind: "k", channelId: CHANNEL, payload: { content: "done" }, status: "sent", createdAt: old },
     ]);
     expect(await notifications.deliverPending()).toBe(1);
     expect((await rowFor("old"))?.status).toBe("sent");
@@ -155,10 +155,10 @@ describe("pruneNotificationDeliveries", () => {
   it("removes finished rows older than the cutoff and keeps pending ones", async () => {
     const old = new Date(Date.now() - 90 * 86_400_000);
     await db.insert(notificationDeliveries).values([
-      { dedupeKey: "sent-old", kind: "k", channelId: CHANNEL, payload: {}, status: "sent", createdAt: old },
-      { dedupeKey: "failed-old", kind: "k", channelId: CHANNEL, payload: {}, status: "failed", createdAt: old },
-      { dedupeKey: "pending-old", kind: "k", channelId: CHANNEL, payload: {}, createdAt: old },
-      { dedupeKey: "sent-new", kind: "k", channelId: CHANNEL, payload: {}, status: "sent" },
+      { tenantId: TEST_TENANT_ID, dedupeKey: "sent-old", kind: "k", channelId: CHANNEL, payload: {}, status: "sent", createdAt: old },
+      { tenantId: TEST_TENANT_ID, dedupeKey: "failed-old", kind: "k", channelId: CHANNEL, payload: {}, status: "failed", createdAt: old },
+      { tenantId: TEST_TENANT_ID, dedupeKey: "pending-old", kind: "k", channelId: CHANNEL, payload: {}, createdAt: old },
+      { tenantId: TEST_TENANT_ID, dedupeKey: "sent-new", kind: "k", channelId: CHANNEL, payload: {}, status: "sent" },
     ]);
     const removed = await pruneNotificationDeliveries(db, new Date(Date.now() - 30 * 86_400_000));
     expect(removed).toBe(2);

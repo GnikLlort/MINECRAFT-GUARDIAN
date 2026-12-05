@@ -530,6 +530,7 @@ export async function getActiveSubscription(
     where: and(
       eq(tenantSubscriptions.tenantId, tenantId),
       inArray(tenantSubscriptions.status, ["trialing", "active", "past_due"]),
+      or(isNull(tenantSubscriptions.currentPeriodEnd), gt(tenantSubscriptions.currentPeriodEnd, new Date())),
     ),
     orderBy: desc(tenantSubscriptions.createdAt),
   });

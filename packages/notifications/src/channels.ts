@@ -1,6 +1,10 @@
 import {
   listManagedChannels,
   listNotificationRoutes,
+  requireTenantId,
+  currentTenantId,
+  currentGuildId,
+  getTenantById,
   type Database,
   type ManagedChannelRow,
 } from "@guardian/database";
@@ -168,7 +172,7 @@ function permissionStatus(permissions: Set<string>): ChannelPermissionStatus {
  * selectors and the save-time validation both use this.
  */
 export class ChannelDirectory {
-  private cached: { value: GuildChannelSnapshot; expiresAt: number } | null = null;
+  private readonly cached = new Map<string, { value: GuildChannelSnapshot; expiresAt: number }>();
   private readonly cacheTtlMs: number;
 
   constructor(private readonly options: ChannelDirectoryOptions) {
@@ -176,11 +180,19 @@ export class ChannelDirectory {
   }
 
   invalidate(): void {
-    this.cached = null;
+    const tenantId = currentTenantId();
+    if (!tenantId) return this.cached.clear();
+    for (const key of this.cached.keys()) {
+      if (JSON.parse(key)[0] === tenantId) this.cached.delete(key);
+    }
   }
 
   async snapshot(force = false): Promise<GuildChannelSnapshot> {
-    if (!force && this.cached && this.cached.expiresAt > Date.now()) return this.cached.value;
+    const tenantId = await requireTenantId(this.options.db);
+    const guildId = currentGuildId();
+    const key = JSON.stringify([tenantId, guildId]);
+    const cached = this.cached.get(key);
+    if (!force && cached && cached.expiresAt > Date.now()) return cached.value;
     const { discord } = this.options;
     const [guild, bot, roles, channels] = await Promise.all([
       discord.getGuild(),
@@ -188,8 +200,13 @@ export class ChannelDirectory {
       discord.getRoles(),
       discord.getChannels(),
     ]);
+    const tenant = await getTenantById(this.options.db, tenantId);
+    if (!tenant || tenant.guildId !== guild.id || (guildId && guild.id !== guildId)) {
+      throw new ValidationError("Discord server does not match the active tenant");
+    }
     const member = await discord.getMember(bot.id);
-    const roleIds = member?.roleIds ?? [];
+    if (!member) throw new ValidationError("The bot is not accessible in this Discord server");
+    const roleIds = member.roleIds;
     const everyoneRole = roles.find((role) => role.id === guild.id);
     const base = new Set<string>(everyoneRole?.permissions ?? []);
     for (const roleId of roleIds) {
@@ -197,7 +214,7 @@ export class ChannelDirectory {
       if (role) for (const name of role.permissions) base.add(name);
     }
     const isOwner = guild.ownerId === bot.id;
-    const everyoneCanViewByDefault = base.has(DISCORD_PERMISSION.VIEW_CHANNEL);
+    const everyoneCanViewByDefault = everyoneRole?.permissions.includes(DISCORD_PERMISSION.VIEW_CHANNEL) ?? false;
 
     const overwrites = new Map<string, { value: DiscordPermissionOverwrite[] | null; error: string | null }>();
     await mapWithConcurrency(channels, 5, async (channel) => {
@@ -274,7 +291,7 @@ export class ChannelDirectory {
       missingGuildPermissions,
       fetchedAt: new Date(),
     };
-    this.cached = { value, expiresAt: Date.now() + this.cacheTtlMs };
+    this.cached.set(key, { value, expiresAt: Date.now() + this.cacheTtlMs });
     return value;
   }
 
@@ -285,12 +302,8 @@ export class ChannelDirectory {
    */
   async validateDestination(channelId: string, options: { sensitive: boolean }): Promise<ChannelInfo> {
     if (!/^\d{17,20}$/.test(channelId)) throw new ValidationError("The channel must be a Discord channel ID");
-    let snapshot = await this.snapshot();
-    let info = snapshot.channels.find((channel) => channel.id === channelId);
-    if (!info) {
-      snapshot = await this.snapshot(true);
-      info = snapshot.channels.find((channel) => channel.id === channelId);
-    }
+    const snapshot = await this.snapshot(true);
+    const info = snapshot.channels.find((channel) => channel.id === channelId);
     if (!info) {
       throw new ValidationError(
         "That channel is not in the configured Discord server. It may have been deleted or belongs to another server.",

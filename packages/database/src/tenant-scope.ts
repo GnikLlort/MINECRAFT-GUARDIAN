@@ -49,7 +49,14 @@ export function runWithTenant<T>(scope: string | { tenantId: string; guildId?: s
   if (!tenantId) throw new TenantContextError("A tenant id is required");
   const current = storage.getStore();
   if (current?.tenantId === tenantId) {
-    return fn();
+    if (current.guildId && guildId && current.guildId !== guildId) {
+      throw new TenantScopeMismatchError("The active guild does not match the requested tenant scope");
+    }
+    // A nested operation can supply the guild that an outer tenant-only scope
+    // omitted, but cannot change an already-bound guild.
+    return !current.guildId && guildId
+      ? storage.run({ tenantId, guildId, platform: false }, fn)
+      : fn();
   }
   if (current && !current.platform) {
     throw new TenantScopeMismatchError(

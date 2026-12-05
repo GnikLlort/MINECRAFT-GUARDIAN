@@ -47,6 +47,20 @@ export function assertSameOrigin(request: RequestLike, appUrl: string): void {
 }
 
 /**
+ * HTML form fallback for browsers that suppress the Origin header or send
+ * Origin: null under a no-referrer policy. An explicit foreign Origin always
+ * fails. Fetch Metadata is browser-controlled but is not authentication: the
+ * caller must also verify the session-bound CSRF token from the form body.
+ * Do not use this for the JSON/header mutation API.
+ */
+export function assertSameOriginForm(request: RequestLike, appUrl: string): void {
+  const origin = request.headers.get("origin");
+  if (origin === new URL(appUrl).origin) return;
+  if ((origin === null || origin === "null") && request.headers.get("sec-fetch-site") === "same-origin") return;
+  throw new ForbiddenError("Cross-origin request rejected");
+}
+
+/**
  * Best-effort client address for audit logs and rate limiting.
  *
  * `x-forwarded-for` is only read when the deployment is known to sit behind
@@ -79,6 +93,8 @@ export function enforceRateLimit(limiter: SlidingWindowRateLimiter, key: string)
 
 /** Rate limiters for authenticated mutations, keyed by session and address. */
 export const mutationRateLimiters = {
+  /** Privileged platform changes are limited independently of tenant traffic. */
+  platform: new SlidingWindowRateLimiter(60_000, 30),
   /** Saving or resetting notification routes: sixty per minute. */
   notifications: new SlidingWindowRateLimiter(60_000, 60),
   /** Test notifications: ten per minute, because each one posts to Discord. */

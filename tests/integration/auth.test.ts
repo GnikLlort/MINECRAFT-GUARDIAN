@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { auditLogs, dashboardSessions, oauthStates, users, type Database } from "@guardian/database";
 import { DiscordOAuthClient } from "@guardian/discord";
@@ -34,6 +34,7 @@ interface OAuthBehaviour {
   /** When set, the token endpoint answers with this status. */
   tokenStatus: number;
   revoked: string[];
+  revokeFailure?: "network" | "http";
 }
 
 let testDb: TestDatabase;
@@ -77,6 +78,8 @@ beforeEach(async () => {
         });
       }
       if (url.endsWith("/oauth2/token/revoke")) {
+        if (oauth.revokeFailure === "network") throw new Error("sensitive access-token");
+        if (oauth.revokeFailure === "http") return json({}, 503);
         oauth.revoked.push(String((init?.body as URLSearchParams).get("token")));
         return json({}, 200);
       }
@@ -192,6 +195,18 @@ describe("completeLogin", () => {
     const audits = await db.select().from(auditLogs).where(eq(auditLogs.action, "auth.login"));
     expect(audits).toHaveLength(1);
     expect(audits[0]).toMatchObject({ actorId: SUPPORT, result: "success" });
+  });
+
+  it.each(["network", "http"] as const)("preserves login and logs safely when revocation fails (%s)", async (failure) => {
+    await authz.assignRole({ discordId: SUPPORT, role: "SUPPORT", assignedBy: OWNER });
+    oauth.revokeFailure = failure;
+    const warning = vi.spyOn(logger, "warn");
+    const result = await login();
+    expect(result.session.session.discordId).toBe(SUPPORT);
+    expect(await auth.authenticate(result.sessionToken)).not.toBeNull();
+    expect(warning).toHaveBeenCalledWith(expect.objectContaining({ stateId: expect.any(String) }), "Discord token revocation failed");
+    expect(JSON.stringify(warning.mock.calls)).not.toContain("access-token");
+    warning.mockRestore();
   });
 
   it("lets the owner in through the tenant membership, not the owner flag", async () => {

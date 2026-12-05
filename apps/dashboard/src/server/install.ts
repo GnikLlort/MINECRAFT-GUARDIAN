@@ -93,7 +93,9 @@ export class TenantInstallService {
     };
   }
 
-  private async botRequest<T>(path: string): Promise<T> {
+  private async botRequest<T>(path: string): Promise<T>;
+  private async botRequest<T>(path: string, allowNotFound: true): Promise<T | null>;
+  private async botRequest<T>(path: string, allowNotFound = false): Promise<T | null> {
     let response: Response;
     try {
       response = await this.fetchImpl(`${DISCORD_API_BASE}${path}`, {
@@ -103,6 +105,7 @@ export class TenantInstallService {
     } catch (error) {
       throw new AppError("EXTERNAL_SERVICE", "Discord is unreachable", { cause: error, expose: false });
     }
+    if (response.status === 404 && allowNotFound) return null;
     if (!response.ok) {
       throw new AppError("EXTERNAL_SERVICE", `Discord returned ${response.status}`, { expose: false });
     }
@@ -129,18 +132,52 @@ export class TenantInstallService {
     missingPermissions: string[];
     tenant: TenantRow | null;
   }> {
-    const guilds = await this.listBotGuilds();
-    const guild = guilds.find((entry) => entry.id === tenant.guildId);
-    if (!guild) {
+    // The bot's target guild is looked up directly. /users/@me/guilds is
+    // an OAuth user endpoint and is not a reliable source of bot permissions.
+    const rawGuild = await this.botRequest<{
+      id: string; name: string; icon?: string | null; owner_id: string;
+    }>(`/guilds/${tenant.guildId}`, true);
+    if (!rawGuild) {
       const updated = await recordInstallation(this.options.db, tenant.id, { installed: false });
       return { installed: false, missingPermissions: [...DISCORD_BOT_REQUIRED_PERMISSIONS], tenant: updated };
     }
-    const missing = this.missingPermissions(guild.permissions);
+    if (rawGuild.id !== tenant.guildId || typeof rawGuild.name !== "string") {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned an invalid guild", { expose: false });
+    }
+    const bot = await this.botRequest<{ id: string }>("/users/@me");
+    if (!/^\d{17,20}$/.test(bot?.id ?? "")) {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid bot identity data", { expose: false });
+    }
+    const [member, roles] = await Promise.all([
+      this.botRequest<{ user?: { id?: string }; roles: string[] }>(`/guilds/${tenant.guildId}/members/${bot.id}`),
+      this.botRequest<{ id: string; permissions: string }[]>(`/guilds/${tenant.guildId}/roles`),
+    ]);
+    if (member?.user?.id !== bot.id ||
+        !Array.isArray(member.roles) || !member.roles.every((role) => typeof role === "string") ||
+        !Array.isArray(roles)) {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid bot membership data", { expose: false });
+    }
+    const assigned = new Set([tenant.guildId, ...member.roles]);
+    const matching = roles.filter((role) => assigned.has(role.id));
+    if ([...assigned].some((id) => !matching.some((role) => role.id === id))) {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned incomplete guild roles", { expose: false });
+    }
+    let permissions = 0n;
+    try {
+      for (const role of matching) {
+        if (typeof role.permissions !== "string" || !/^\d+$/.test(role.permissions)) throw new Error();
+        permissions |= BigInt(role.permissions);
+      }
+    } catch {
+      throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid guild permissions", { expose: false });
+    }
+    if (rawGuild.owner_id === bot.id) permissions |= DISCORD_ADMINISTRATOR;
+    const missing = this.missingPermissions(permissions.toString());
     const updated = await recordInstallation(this.options.db, tenant.id, {
       installed: true,
-      name: guild.name,
-      iconUrl: guild.iconUrl,
-      permissions: guild.permissions,
+      name: rawGuild.name,
+      iconUrl: rawGuild.icon ? `https://cdn.discordapp.com/icons/${rawGuild.id}/${rawGuild.icon}.png?size=64` : null,
+      permissions: permissions.toString(),
     });
     return { installed: true, missingPermissions: missing, tenant: updated };
   }

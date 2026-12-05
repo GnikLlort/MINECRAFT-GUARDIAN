@@ -57,11 +57,15 @@ export class BotRuntime {
 
   async contextFor(guildId: string): Promise<TenantRuntime | null> {
     const cached = this.contexts.get(guildId);
-    if (cached && cached.tenant.status === "active") return cached;
-
     const tenant = await getTenantByGuildId(this.options.db, guildId);
-    if (!tenant || tenant.status !== "active") return null;
-    if (cached && cached.tenant.status === tenant.status) return cached;
+    if (!tenant || tenant.status !== "active") {
+      this.contexts.delete(guildId);
+      return null;
+    }
+    if (cached && cached.tenant.id === tenant.id) {
+      cached.tenant = tenant;
+      return cached;
+    }
 
     // Built inside the tenant scope: loading settings and security config is
     // tenant-scoped work.

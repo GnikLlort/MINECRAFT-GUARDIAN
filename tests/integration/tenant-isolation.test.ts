@@ -60,6 +60,18 @@ beforeEach(async () => {
 });
 
 describe("tenant scope", () => {
+  it("binds a missing guild in nested tenant work and rejects a mismatched guild", async () => {
+    await runWithTenant(TEST_TENANT_ID, async () => {
+      expect(currentGuildId()).toBeNull();
+      await runWithTenant({ tenantId: TEST_TENANT_ID, guildId: TEST_TENANT_GUILD_ID }, async () => {
+        await Promise.resolve();
+        expect(currentGuildId()).toBe(TEST_TENANT_GUILD_ID);
+        expect(() => runWithTenant({ tenantId: TEST_TENANT_ID, guildId: OTHER_GUILD }, () => null)).toThrow();
+      });
+      expect(currentGuildId()).toBeNull();
+    });
+  });
+
   it("fails closed when a tenant-owned query runs without a scope", async () => {
     expect(currentTenantId()).toBeNull();
     await expect(listTickets(db, { page: 1, pageSize: 10 })).rejects.toBeInstanceOf(TenantContextError);

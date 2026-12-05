@@ -3,6 +3,9 @@ import {
   deleteNotificationRoute,
   getNotificationRoute,
   listNotificationRoutes,
+  requireTenantId,
+  currentGuildId,
+  currentTenantId,
   upsertNotificationRoute,
   writeAuditLog,
   type Database,
@@ -124,7 +127,7 @@ export class NotificationRouter implements NotificationDispatcher {
       enabled: update.enabled,
       actorId,
     });
-    this.cache.delete(definition.id);
+    this.cache.delete(await this.cacheKey(definition.id));
     await writeAuditLog(this.options.db, {
       actorId,
       actorType: "discord_user",
@@ -147,7 +150,7 @@ export class NotificationRouter implements NotificationDispatcher {
     const definition = this.requireCategory(category);
     const before = await this.route(definition.id);
     const removed = await deleteNotificationRoute(this.options.db, definition.id);
-    this.cache.delete(definition.id);
+    this.cache.delete(await this.cacheKey(definition.id));
     await writeAuditLog(this.options.db, {
       actorId,
       actorType: "discord_user",
@@ -261,9 +264,13 @@ export class NotificationRouter implements NotificationDispatcher {
     return { id: result.id, channelId, delivered: result.delivered };
   }
 
-  /** Drops every cached route, for example after a bulk import. */
+  /** Drops this tenant’s cached routes, or all routes when no tenant is scoped. */
   invalidate(): void {
-    this.cache.clear();
+    const tenantId = currentTenantId();
+    if (!tenantId) return this.cache.clear();
+    for (const key of this.cache.keys()) {
+      if (JSON.parse(key)[0] === tenantId) this.cache.delete(key);
+    }
   }
 
   private requireCategory(category: string): NotificationCategoryDefinition {
@@ -272,12 +279,17 @@ export class NotificationRouter implements NotificationDispatcher {
     return definition;
   }
 
+  private async cacheKey(category: string): Promise<string> {
+    return JSON.stringify([await requireTenantId(this.options.db), currentGuildId(), category]);
+  }
+
   private async route(category: string): Promise<NotificationRouteRow | null> {
     const now = this.now().getTime();
-    const cached = this.cache.get(category);
+    const key = await this.cacheKey(category);
+    const cached = this.cache.get(key);
     if (cached && cached.expiresAt > now) return cached.row;
     const row = await getNotificationRoute(this.options.db, category);
-    this.cache.set(category, { row, expiresAt: now + this.cacheTtlMs });
+    this.cache.set(key, { row, expiresAt: now + this.cacheTtlMs });
     return row;
   }
 }

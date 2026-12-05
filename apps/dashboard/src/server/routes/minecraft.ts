@@ -52,10 +52,10 @@ export function handleListServers(request: Request, deps: RouteDeps): Promise<Re
 
 const createSchema = z.object({
   name: z.string().min(2).max(64),
-  edition: z.enum(["java", "bedrock"]),
+  edition: z.literal("java"),
   address: z.string().min(1).max(253),
   port: z.number().int().min(1).max(65_535).optional(),
-  transport: z.enum(["auto", "tcp", "raknet", "nethernet"]).optional(),
+  transport: z.enum(["auto", "tcp"]).optional(),
   enabled: z.boolean().optional(),
   pollingIntervalSeconds: z.number().int().min(15).max(86_400).optional(),
   timeoutMs: z.number().int().min(500).max(30_000).optional(),
@@ -79,9 +79,6 @@ export function handleCreateServer(request: Request, deps: RouteDeps): Promise<R
     const guarded = await guard(request, deps, OWNER_MUTATION);
     if (isResponse(guarded)) return guarded;
     enforceRateLimit(mutationRateLimiters.minecraft, limitKey(request, deps, guarded.session.discordId));
-    // The plan decides both whether monitoring is included and how many
-    // servers the tenant may register.
-    await deps.services.entitlements.assertCanAddMinecraftServer(guarded.tenant!.id);
     const body = await readJson(request, createSchema);
     for (const channelId of [
       body.notificationChannelId,

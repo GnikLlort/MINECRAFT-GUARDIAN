@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -10,6 +10,10 @@ import {
   auditLogs,
   backups,
   dashboardSessions,
+  ensureTenant,
+  runWithTenant,
+  setTenantEntitlementOverride,
+  setTenantStatus,
   notificationDeliveries,
   type Database,
 } from "@guardian/database";
@@ -27,7 +31,7 @@ import {
 import { QUEUE, QUEUE_DEFINITIONS, buildSchedules, everySeconds, type QueueName } from "../../apps/worker/src/queues.js";
 import { createWorker, type WorkerHandle } from "../../apps/worker/src/worker.js";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
-import { createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
+import { createTestDatabase, TEST_TENANT_ID, type TestDatabase } from "../helpers/postgres.js";
 
 const OWNER = "100000000000000001";
 const MEMBER = "200000000000000002";
@@ -336,11 +340,11 @@ describe("notifications.retry", () => {
   it("delivers pending rows and stops on a deleted channel", async () => {
     const { run, discord } = makeHarness();
     await testDb.handle.pool.query(
-      `INSERT INTO notification_deliveries (dedupe_key, kind, channel_id, payload, status, created_at) VALUES
-         ('a', 'minecraft.offline', $1, '{"content":"one"}'::jsonb, 'pending', now() - interval '1 minute'),
-         ('b', 'minecraft.offline', $2, '{"content":"two"}'::jsonb, 'pending', now() - interval '1 minute'),
-         ('c', 'minecraft.offline', $1, '{"content":"three"}'::jsonb, 'sent', now() - interval '1 minute'),
-         ('d', 'minecraft.offline', $1, '{"content":"four"}'::jsonb, 'pending', now())`,
+      `INSERT INTO notification_deliveries (tenant_id, dedupe_key, kind, channel_id, payload, status, created_at) VALUES
+         ('${TEST_TENANT_ID}', 'a', 'minecraft.offline', $1, '{"content":"one"}'::jsonb, 'pending', now() - interval '1 minute'),
+         ('${TEST_TENANT_ID}', 'b', 'minecraft.offline', $2, '{"content":"two"}'::jsonb, 'pending', now() - interval '1 minute'),
+         ('${TEST_TENANT_ID}', 'c', 'minecraft.offline', $1, '{"content":"three"}'::jsonb, 'sent', now() - interval '1 minute'),
+         ('${TEST_TENANT_ID}', 'd', 'minecraft.offline', $1, '{"content":"four"}'::jsonb, 'pending', now())`,
       [CHANNEL, MISSING_CHANNEL],
     );
 
@@ -430,6 +434,7 @@ describe("community.expire", () => {
 describe("maintenance.prune", () => {
   it("deletes expired and old operational data but keeps the audit log", async () => {
     const { run } = makeHarness();
+    await setTenantEntitlementOverride(db, { tenantId: TEST_TENANT_ID, feature: "minecraft.history_days", enabled: true, limitValue: 90, grantedBy: OWNER });
     const user = await testDb.handle.pool.query<{ id: string }>(
       `INSERT INTO users (discord_id, username) VALUES ($1, 'member') RETURNING id`,
       [MEMBER],
@@ -452,9 +457,9 @@ describe("maintenance.prune", () => {
       },
     ]);
     await testDb.handle.pool.query(
-      `INSERT INTO notification_deliveries (dedupe_key, kind, channel_id, payload, status, created_at) VALUES
-         ('old', 'minecraft.offline', $1, '{}'::jsonb, 'sent', now() - interval '60 days'),
-         ('new', 'minecraft.offline', $1, '{}'::jsonb, 'sent', now() - interval '2 days')`,
+      `INSERT INTO notification_deliveries (tenant_id, dedupe_key, kind, channel_id, payload, status, created_at) VALUES
+         ('${TEST_TENANT_ID}', 'old', 'minecraft.offline', $1, '{}'::jsonb, 'sent', now() - interval '60 days'),
+         ('${TEST_TENANT_ID}', 'new', 'minecraft.offline', $1, '{}'::jsonb, 'sent', now() - interval '2 days')`,
       [CHANNEL],
     );
     const verification = await testDb.handle.pool.query<{ id: string }>(
@@ -535,7 +540,7 @@ describe("backup jobs", () => {
     expect(record).toMatchObject({ filename: fileName, status: "verified", triggeredBy: "system:worker", verificationResult: "ok" });
     expect(record?.sizeBytes).toBe(Number(created.sizeBytes));
     expect(record?.checksumSha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(record?.retentionExpiresAt?.getTime()).toBeGreaterThan(Date.now() + 29 * DAY);
+    expect(record?.retentionExpiresAt?.getTime()).toBe(new Date("2026-12-03T21:45:00Z").getTime() + 30 * DAY);
     expect(record?.metadata).toMatchObject({ tables: 67 });
     expect((record?.metadata as { rows: number }).rows).toBeGreaterThanOrEqual(2);
     const audit = await db.select().from(auditLogs).where(eq(auditLogs.action, "backup.created"));
@@ -547,7 +552,9 @@ describe("backup jobs", () => {
     expect(await db.select().from(backups)).toHaveLength(1);
     expect(await listBackupFiles(directory)).toHaveLength(1);
 
-    deps.now = undefined;
+    const backupMtime = new Date("2026-12-03T21:45:00Z");
+    await utimes(join(directory, fileName), backupMtime, backupMtime);
+    deps.now = () => new Date("2026-12-04T21:45:00Z");
     deps.backup.retentionDays = 0;
     expect(await pruneBackupsJob(deps)).toEqual({ deleted: 1, kept: 0 });
     const [pruned] = await db.select().from(backups).where(eq(backups.filename, fileName));
@@ -589,8 +596,8 @@ describe("pg-boss runtime", () => {
   it("registers queues and schedules and runs a job end to end", async () => {
     const harness = makeHarness();
     await testDb.handle.pool.query(
-      `INSERT INTO notification_deliveries (dedupe_key, kind, channel_id, payload, status, created_at)
-       VALUES ('queued', 'minecraft.offline', $1, '{"content":"queued"}'::jsonb, 'pending', now() - interval '1 minute')`,
+      `INSERT INTO notification_deliveries (tenant_id, dedupe_key, kind, channel_id, payload, status, created_at)
+       VALUES ('${TEST_TENANT_ID}', 'queued', 'minecraft.offline', $1, '{"content":"queued"}'::jsonb, 'pending', now() - interval '1 minute')`,
       [CHANNEL],
     );
     let worker: WorkerHandle | undefined;
@@ -653,4 +660,71 @@ describe("pg-boss runtime", () => {
     expect(health.rows).toEqual([{ status: "down" }]);
     expect((await worker.health()).worker).toEqual({ status: "fail", message: "not started" });
   }, 60_000);
+});
+
+
+describe("multi-tenant monitoring boundaries", () => {
+  it("atomically enforces Minecraft server limits for simultaneous creations", async () => {
+    const { deps } = makeHarness();
+    await setTenantEntitlementOverride(db, { tenantId: TEST_TENANT_ID, feature: "minecraft.servers", enabled: true, limitValue: 2, grantedBy: OWNER });
+    const results = await Promise.allSettled(Array.from({ length: 10 }, (_, i) =>
+      runWithTenant({ tenantId: TEST_TENANT_ID, guildId: GUILD }, () =>
+        deps.monitor.createServer({ name: `Server ${i}`, edition: "java", address: "play.example.com" }, OWNER)),
+    ));
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(2);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(8);
+    const count = await testDb.handle.pool.query<{ count: string }>("SELECT count(*)::text AS count FROM minecraft_servers WHERE tenant_id = $1 AND deleted_at IS NULL", [TEST_TENANT_ID]);
+    expect(count.rows[0]?.count).toBe("2");
+  });
+
+  it("dispatches only each tenant's own Java servers and ignores preserved unsupported records", async () => {
+    const { deps, run, enqueued } = makeHarness();
+    const other = (await ensureTenant(db, { guildId: "900000000000000002", name: "Other", guildOwnerDiscordId: OWNER })).tenant;
+    const a = await runWithTenant({ tenantId: TEST_TENANT_ID, guildId: GUILD }, () => deps.monitor.createServer({ name: "Java A", edition: "java", address: "play.example.com" }, OWNER));
+    const b = await runWithTenant({ tenantId: other.id, guildId: other.guildId }, () => deps.monitor.createServer({ name: "Java B", edition: "java", address: "play.example.com" }, OWNER));
+    const legacy = await testDb.handle.pool.query<{ id: string }>(
+      "INSERT INTO minecraft_servers (tenant_id, name, edition, address, port, enabled, created_by) VALUES ($1, 'Legacy', 'bedrock', 'play.example.com', 19132, true, $2) RETURNING id", [other.id, OWNER]);
+    await run(QUEUE.minecraftDispatch, {});
+    expect(enqueued.filter((entry) => entry.queue === QUEUE.minecraftCheck).map((entry) => entry.payload)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ serverId: a.id, tenantId: TEST_TENANT_ID, guildId: GUILD }),
+      expect.objectContaining({ serverId: b.id, tenantId: other.id, guildId: other.guildId }),
+    ]));
+    expect(enqueued.filter((entry) => entry.queue === QUEUE.minecraftCheck)).toHaveLength(2);
+    expect(await runWithTenant({ tenantId: other.id, guildId: other.guildId }, () => deps.monitor.checkServer(legacy.rows[0]!.id))).toBeNull();
+    expect((await testDb.handle.pool.query("SELECT id FROM minecraft_servers WHERE id = $1", [legacy.rows[0]!.id])).rowCount).toBe(1);
+  });
+
+  it("rechecks status, guild and monitoring entitlement on queued jobs", async () => {
+    const { deps, run } = makeHarness();
+    const server = await deps.monitor.createServer({ name: "Queued", edition: "java", address: "play.example.com" }, OWNER);
+    const payload = { serverId: server.id, tenantId: TEST_TENANT_ID, guildId: GUILD };
+    await setTenantEntitlementOverride(db, { tenantId: TEST_TENANT_ID, feature: "minecraft.monitoring", enabled: false, limitValue: null, grantedBy: OWNER });
+    expect(await run(QUEUE.minecraftCheck, payload)).toMatchObject({ skipped: true });
+    await setTenantEntitlementOverride(db, { tenantId: TEST_TENANT_ID, feature: "minecraft.monitoring", enabled: true, limitValue: null, grantedBy: OWNER });
+    expect(await run(QUEUE.minecraftCheck, { ...payload, guildId: "900000000000000002" })).toMatchObject({ skipped: true });
+    await setTenantStatus(db, TEST_TENANT_ID, { status: "suspended", actorId: OWNER });
+    expect(await run(QUEUE.minecraftCheck, payload)).toMatchObject({ skipped: true });
+    expect((await testDb.handle.pool.query("SELECT id FROM server_checks WHERE server_id = $1", [server.id])).rowCount).toBe(0);
+  });
+
+  it("prunes each tenant's checks using its own retention and preserves unlimited history", async () => {
+    const { deps, run } = makeHarness();
+    const other = (await ensureTenant(db, { guildId: "900000000000000002", name: "Other", guildOwnerDiscordId: OWNER })).tenant;
+    const a = await runWithTenant({ tenantId: TEST_TENANT_ID, guildId: GUILD }, () => deps.monitor.createServer({ name: "History A", edition: "java", address: "play.example.com" }, OWNER));
+    const b = await runWithTenant({ tenantId: other.id, guildId: other.guildId }, () => deps.monitor.createServer({ name: "History B", edition: "java", address: "play.example.com" }, OWNER));
+    for (const server of [a, b]) {
+      for (const days of [20, 40, 100, 400]) {
+        await testDb.handle.pool.query("INSERT INTO server_checks (tenant_id, server_id, online, checked_at) VALUES ($1, $2, true, now() - ($3 * interval '1 day'))", [server.tenantId, server.id, days]);
+      }
+    }
+    await setTenantEntitlementOverride(db, { tenantId: TEST_TENANT_ID, feature: "minecraft.history_days", enabled: true, limitValue: 30, grantedBy: OWNER });
+    await setTenantEntitlementOverride(db, { tenantId: other.id, feature: "minecraft.history_days", enabled: true, limitValue: 365, grantedBy: OWNER });
+    await run(QUEUE.maintenancePrune, {});
+    const remaining = await testDb.handle.pool.query<{ tenant_id: string; count: string }>("SELECT tenant_id, count(*)::text AS count FROM server_checks GROUP BY tenant_id", []);
+    expect(remaining.rows).toEqual(expect.arrayContaining([{ tenant_id: TEST_TENANT_ID, count: "1" }, { tenant_id: other.id, count: "3" }]));
+    await setTenantEntitlementOverride(db, { tenantId: other.id, feature: "minecraft.history_days", enabled: false, limitValue: null, grantedBy: OWNER });
+    await testDb.handle.pool.query("UPDATE server_checks SET checked_at = now() - interval '500 days' WHERE tenant_id = $1", [other.id]);
+    await run(QUEUE.maintenancePrune, {});
+    expect((await testDb.handle.pool.query("SELECT id FROM server_checks WHERE tenant_id = $1", [other.id])).rowCount).toBe(3);
+  });
 });

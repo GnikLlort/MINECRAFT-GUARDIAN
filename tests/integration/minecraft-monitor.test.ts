@@ -94,10 +94,8 @@ describe("server configuration", () => {
     await expect(newServer({ port: 70000 })).rejects.toThrow(ValidationError);
   });
 
-  it("uses the Bedrock default port and rejects impossible transport combinations", async () => {
-    const bedrock = await newServer({ name: "Bedrock", edition: "bedrock", address: "bedrock.example.com" });
-    expect(bedrock.port).toBe(19132);
-    await expect(newServer({ edition: "bedrock", transport: "tcp" })).rejects.toThrow(/Bedrock/);
+  it("rejects new unsupported editions and impossible transport combinations", async () => {
+    await expect(newServer({ edition: "bedrock", address: "bedrock.example.com" })).rejects.toThrow(/Java/);
     await expect(newServer({ edition: "java", transport: "raknet" })).rejects.toThrow(/Java/);
   });
 
@@ -200,10 +198,10 @@ describe("status transitions", () => {
   });
 
   it("treats an unsupported protocol as unknown, never as offline", async () => {
-    const server = await newServer({ edition: "bedrock", transport: "raknet", address: "bedrock.example.com" });
+    const server = await newServer();
     await monitor.checkServer(server.id);
     pingImpl = async () => {
-      throw new PingError("unsupported_protocol", "RakNet pong carries no MOTD");
+      throw new PingError("unsupported_protocol", "Unsupported status protocol");
     };
     clock.now = new Date(clock.now.getTime() + 60_000);
     const outcome = await monitor.checkServer(server.id);

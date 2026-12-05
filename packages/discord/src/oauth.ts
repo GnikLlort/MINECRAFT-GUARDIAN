@@ -188,15 +188,23 @@ export class DiscordOAuthClient {
 
   async revokeToken(token: string): Promise<void> {
     const body = new URLSearchParams({ token, token_type_hint: "access_token" });
-    await this.fetchImpl(DISCORD_OAUTH_REVOKE_URL, {
-      method: "POST",
-      headers: {
-        Authorization: this.basicAuth(),
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body,
-      signal: AbortSignal.timeout(this.timeoutMs),
-    }).catch(() => undefined);
+    let response: Response;
+    try {
+      response = await this.fetchImpl(DISCORD_OAUTH_REVOKE_URL, {
+        method: "POST",
+        headers: {
+          Authorization: this.basicAuth(),
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch {
+      // Do not preserve the original error: fetch implementations can include
+      // request details. Callers log a safe diagnostic and continue cleanup.
+      throw new ExternalServiceError("Discord token revocation was unreachable");
+    }
+    if (!response.ok) throw new ExternalServiceError(`Discord token revocation failed with status ${response.status}`);
   }
 
   private basicAuth(): string {

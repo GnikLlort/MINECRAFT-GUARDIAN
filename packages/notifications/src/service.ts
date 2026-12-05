@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import {
   countDeliveriesByStatus,
+  getTenantById,
   listNotificationDeliveries,
   notificationDeliveries,
   requireTenantId,
@@ -243,8 +244,9 @@ export class NotificationService implements NotificationDispatcher {
 
   /** The state a delivery row is in right now. */
   async state(deliveryId: string): Promise<DeliveryState> {
+    const tenantId = await requireTenantId(this.db);
     const row = await this.db.query.notificationDeliveries.findFirst({
-      where: eq(notificationDeliveries.id, deliveryId),
+      where: and(eq(notificationDeliveries.id, deliveryId), eq(notificationDeliveries.tenantId, tenantId)),
       columns: { status: true },
     });
     if (!row) return "missing";
@@ -253,8 +255,9 @@ export class NotificationService implements NotificationDispatcher {
 
   /** The last error of a delivery, or null. */
   async failure(deliveryId: string): Promise<string | null> {
+    const tenantId = await requireTenantId(this.db);
     const row = await this.db.query.notificationDeliveries.findFirst({
-      where: eq(notificationDeliveries.id, deliveryId),
+      where: and(eq(notificationDeliveries.id, deliveryId), eq(notificationDeliveries.tenantId, tenantId)),
       columns: { errorMessage: true },
     });
     return row?.errorMessage ?? null;
@@ -262,13 +265,16 @@ export class NotificationService implements NotificationDispatcher {
 
   /** One delivery attempt, with the state the row ended in. */
   private async attempt(deliveryId: string): Promise<DeliveryState> {
+    const tenantId = await requireTenantId(this.db);
     const row = await this.db.query.notificationDeliveries.findFirst({
-      where: eq(notificationDeliveries.id, deliveryId),
+      where: and(eq(notificationDeliveries.id, deliveryId), eq(notificationDeliveries.tenantId, tenantId)),
     });
     if (!row) return "missing";
     if (row.status === "sent" || row.status === "skipped") return row.status;
     // "failed" is terminal until an explicit manual retry resets it.
     if (row.status === "failed") return "failed";
+    const tenant = await getTenantById(this.db, tenantId);
+    if (!tenant || tenant.status !== "active") return "pending";
     const maxAttempts = Math.max(1, row.maxAttempts);
     if (row.attempts >= maxAttempts || !row.channelId) return "failed";
 
@@ -281,6 +287,7 @@ export class NotificationService implements NotificationDispatcher {
       .where(
         and(
           eq(notificationDeliveries.id, deliveryId),
+          eq(notificationDeliveries.tenantId, tenantId),
           eq(notificationDeliveries.status, "pending"),
           lt(notificationDeliveries.attempts, maxAttempts),
           or(isNull(notificationDeliveries.lockedUntil), lt(notificationDeliveries.lockedUntil, now)),
@@ -291,6 +298,11 @@ export class NotificationService implements NotificationDispatcher {
 
     const attempts = row.attempts + 1;
     try {
+      // Resolve the channel through the tenant-scoped gateway immediately before sending.
+      // Discord message endpoints accept IDs from any guild the bot belongs to.
+      if ((await this.discord.getGuild()).id !== tenant.guildId || !(await this.discord.getChannel(row.channelId))) {
+        throw new NotFoundError("Notification channel is unavailable in this server");
+      }
       const messageId = await this.discord.sendChannelMessage(
         row.channelId,
         row.payload as unknown as DiscordMessagePayload,
@@ -338,6 +350,7 @@ export class NotificationService implements NotificationDispatcher {
    * of rows attempted.
    */
   async deliverPending(limit = 50): Promise<number> {
+    const tenantId = await requireTenantId(this.db);
     const now = this.now();
     const rows = await this.db
       .select({ id: notificationDeliveries.id })
@@ -345,6 +358,7 @@ export class NotificationService implements NotificationDispatcher {
       .where(
         and(
           eq(notificationDeliveries.status, "pending"),
+          eq(notificationDeliveries.tenantId, tenantId),
           lt(notificationDeliveries.attempts, notificationDeliveries.maxAttempts),
           or(isNull(notificationDeliveries.nextAttemptAt), lt(notificationDeliveries.nextAttemptAt, now)),
           or(isNull(notificationDeliveries.lockedUntil), lt(notificationDeliveries.lockedUntil, now)),
@@ -368,8 +382,9 @@ export class NotificationService implements NotificationDispatcher {
    * history still shows how often delivery was tried.
    */
   async retry(deliveryId: string): Promise<{ id: string; delivered: boolean }> {
+    const tenantId = await requireTenantId(this.db);
     const row = await this.db.query.notificationDeliveries.findFirst({
-      where: eq(notificationDeliveries.id, deliveryId),
+      where: and(eq(notificationDeliveries.id, deliveryId), eq(notificationDeliveries.tenantId, tenantId)),
     });
     if (!row) throw new NotFoundError("Notification not found");
     if (row.status === "sent" || row.status === "skipped") {
@@ -389,6 +404,7 @@ export class NotificationService implements NotificationDispatcher {
       .where(
         and(
           eq(notificationDeliveries.id, deliveryId),
+          eq(notificationDeliveries.tenantId, tenantId),
           inArray(notificationDeliveries.status, ["pending", "failed"]),
           or(isNull(notificationDeliveries.lockedUntil), lt(notificationDeliveries.lockedUntil, now)),
         ),
@@ -421,9 +437,10 @@ export class NotificationService implements NotificationDispatcher {
 
 /** Marks old sent/failed deliveries for cleanup. */
 export async function pruneNotificationDeliveries(db: DbExecutor, cutoff: Date): Promise<number> {
+  const tenantId = await requireTenantId(db);
   const rows = await db
     .delete(notificationDeliveries)
-    .where(and(sql`${notificationDeliveries.status} <> 'pending'`, lt(notificationDeliveries.createdAt, cutoff)))
+    .where(and(eq(notificationDeliveries.tenantId, tenantId), sql`${notificationDeliveries.status} <> 'pending'`, lt(notificationDeliveries.createdAt, cutoff)))
     .returning({ id: notificationDeliveries.id });
   return rows.length;
 }

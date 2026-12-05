@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { sql } from "drizzle-orm";
+import { EntitlementService } from "@guardian/permissions";
 import {
   createIncident,
   createMaintenanceWindow,
@@ -17,6 +19,7 @@ import {
   listServers,
   listUptimeAggregates,
   lockServer,
+  requireTenantId,
   markMaintenanceNotified,
   softDeleteServer,
   summariseChecks,
@@ -41,7 +44,6 @@ import {
   type Logger,
 } from "@guardian/shared";
 import { DEFAULT_PORTS } from "./compatibility.js";
-import { pingBedrock } from "./protocol/bedrock.js";
 import { pingJava } from "./protocol/java.js";
 import { PingError, type PingResult } from "./protocol/types.js";
 
@@ -132,7 +134,7 @@ export function toIncidentView(incident: ServerIncidentRow): IncidentView {
  * "the server did not answer". They are reported as monitoring errors and
  * never open an outage on their own.
  */
-const MONITORING_ERROR_CODES = new Set(["protocol_error", "invalid_response", "status_disabled", "unsupported_protocol"]);
+const MONITORING_ERROR_CODES = new Set(["dns", "protocol_error", "invalid_response", "status_disabled", "unsupported_protocol"]);
 
 function isUniqueViolation(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "23505";
@@ -141,9 +143,8 @@ function isUniqueViolation(error: unknown): boolean {
 /**
  * Remote Minecraft monitoring.
  *
- * Only status protocols are used: the Java Server List Ping over TCP, the
- * Bedrock RakNet unconnected ping over UDP and the NetherNet HTTP capability
- * check. No plugin, RCON, server login or Mojang/Microsoft account is
+ * Only the Java Server List Ping over TCP is used. Legacy unsupported
+ * editions are preserved but never monitored. No plugin, RCON, server login or Mojang/Microsoft account is
  * involved.
  *
  * The status of a server only ever changes as the result of a check that
@@ -165,7 +166,9 @@ export class MinecraftMonitor {
   async checkServer(serverId: string): Promise<CheckOutcome | null> {
     const { db, logger } = this.options;
     const initial = await getServerById(db, serverId);
-    if (!initial || initial.deletedAt || !initial.enabled) return null;
+    if (!initial || initial.deletedAt || !initial.enabled || initial.edition !== "java") return null;
+    const tenantId = await requireTenantId(db);
+    if (!(await new EntitlementService(db).hasFeature(tenantId, "minecraft.monitoring"))) return null;
 
     const now = this.now();
     const maintenance = initial.maintenanceMode || (await getActiveMaintenanceWindow(db, initial.id, now)) !== null;
@@ -181,13 +184,17 @@ export class MinecraftMonitor {
           : new PingError("network", caught instanceof Error ? caught.message : "Unknown ping failure", { cause: caught });
     }
 
+    // The entitlement can be revoked while the network request is in flight.
+    if (!(await new EntitlementService(db).hasFeature(tenantId, "minecraft.monitoring"))) return null;
+
     // The check row, the status change, the incident and the notification are
     // one unit: either all of them are stored, or none is. The row lock makes
     // two checks of the same server run one after the other.
     const outcome = await db.transaction(async (tx) => {
       await lockServer(tx, serverId);
       const server = await getServerById(tx, serverId);
-      if (!server || server.deletedAt || !server.enabled) return null;
+      if (!server || server.deletedAt || !server.enabled || server.edition !== "java" ||
+        server.address !== initial.address || server.port !== initial.port || server.transport !== initial.transport) return null;
 
       const check = await insertCheck(tx, {
         serverId: server.id,
@@ -603,31 +610,36 @@ export class MinecraftMonitor {
     const parsed = CreateServerSchema.safeParse(input);
     if (!parsed.success) throw new ValidationError("Invalid server", parsed.error.issues);
     const value = parsed.data;
+    if (value.edition !== "java") throw new ValidationError("Only Minecraft Java Edition is supported");
     if (!HOSTNAME.test(value.address) && !IPV6.test(value.address)) {
       throw new ValidationError("Address must be a hostname or IP address without a scheme or path");
     }
     if (value.edition === "java" && !["auto", "tcp"].includes(value.transport)) {
       throw new ValidationError("Java servers support the tcp transport only");
     }
-    if (value.edition === "bedrock" && value.transport === "tcp") {
-      throw new ValidationError("Bedrock servers support the auto, raknet and nethernet transports");
-    }
-    const server = await createServer(this.options.db, {
-      ...value,
-      name: sanitizePlainText(value.name, 64),
-      port: value.port ?? DEFAULT_PORTS[value.edition],
-      createdBy: actorId,
+    const tenantId = await requireTenantId(this.options.db);
+    return this.options.db.transaction(async (tx) => {
+      // Serialises quota checks and inserts for this tenant across dashboard,
+      // bot and worker processes, not just within a single Node.js instance.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${tenantId}, 0))`);
+      await new EntitlementService(tx).assertCanAddMinecraftServer(tenantId);
+      const server = await createServer(tx, {
+        ...value,
+        name: sanitizePlainText(value.name, 64),
+        port: value.port ?? DEFAULT_PORTS.java,
+        createdBy: actorId,
+      });
+      await writeAuditLog(tx, {
+        actorId,
+        actorType: "discord_user",
+        action: "minecraft.server_created",
+        targetType: "minecraft_server",
+        targetId: server.id,
+        result: "success",
+        metadata: { name: server.name, edition: server.edition, address: server.address, port: server.port, transport: server.transport },
+      });
+      return server;
     });
-    await writeAuditLog(this.options.db, {
-      actorId,
-      actorType: "discord_user",
-      action: "minecraft.server_created",
-      targetType: "minecraft_server",
-      targetId: server.id,
-      result: "success",
-      metadata: { name: server.name, edition: server.edition, address: server.address, port: server.port, transport: server.transport },
-    });
-    return server;
   }
 
   async updateServer(id: string, input: unknown, actorId: string): Promise<MinecraftServerRow> {
@@ -644,8 +656,8 @@ export class MinecraftMonitor {
     if (edition === "java" && !["auto", "tcp"].includes(transport)) {
       throw new ValidationError("Java servers support the tcp transport only");
     }
-    if (edition === "bedrock" && transport === "tcp") {
-      throw new ValidationError("Bedrock servers support the auto, raknet and nethernet transports");
+    if (edition !== "java" && (patch.edition !== undefined || patch.enabled === true)) {
+      throw new ValidationError("Only Minecraft Java Edition can be monitored");
     }
     // Changing the address resets the observed status; the next check decides.
     const addressChanged =
@@ -853,10 +865,8 @@ export function isStale(server: Pick<MinecraftServerRow, "lastCheckAt" | "pollin
 }
 
 function defaultPing(server: MinecraftServerRow): Promise<PingResult> {
-  const options = { host: server.address, port: server.port, timeoutMs: server.timeoutMs };
-  if (server.edition === "java") {
-    return pingJava({ ...options, srv: server.transport === "auto" });
+  if (server.edition !== "java") {
+    throw new PingError("unsupported_protocol", "Only Minecraft Java Edition is supported");
   }
-  const transport = server.transport === "tcp" ? "auto" : server.transport;
-  return pingBedrock({ ...options, transport });
+  return pingJava({ host: server.address, port: server.port, timeoutMs: server.timeoutMs, srv: server.transport === "auto" });
 }

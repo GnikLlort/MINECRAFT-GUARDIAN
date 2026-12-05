@@ -120,6 +120,8 @@ import {
   handlePlatformTenant,
   handlePlatformTenants,
 } from "../../apps/dashboard/src/server/routes/tenants.js";
+import { handlePlatformTenantAction } from "../../apps/dashboard/src/server/routes/platform-actions.js";
+import { handleTenantSelect } from "../../apps/dashboard/src/server/routes/tenant-select.js";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
 import { runWithTenant, tenantMembers, upsertTenantMember } from "@guardian/database";
 import { TEST_TENANT_ID, createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
@@ -2084,7 +2086,7 @@ describe("plan entitlements", () => {
   });
 });
 
-describe("platform console (read-only)", () => {
+describe("platform console", () => {
   it("monitors every tenant but is closed to anyone else", async () => {
     const owner = await login(OWNER);
     const list = await handlePlatformTenants(get(owner, "/api/platform/tenants"), deps);
@@ -2107,7 +2109,7 @@ describe("platform console (read-only)", () => {
     expect((await handlePlatformPlans(get(admin, "/api/platform/plans"), deps)).status).toBe(403);
   });
 
-  it("exposes the seeded plan matrix without an editing endpoint", async () => {
+  it("exposes the seeded plan matrix and a tenant action endpoint", async () => {
     const owner = await login(OWNER);
     const catalog = await handlePlatformPlans(get(owner, "/api/platform/plans"), deps);
     expect(catalog.status).toBe(200);
@@ -2121,7 +2123,135 @@ describe("platform console (read-only)", () => {
     expect(existsSync(join(base, "plans/[code]/route.ts"))).toBe(false);
     expect(existsSync(join(base, "tenants/[id]/entitlements/route.ts"))).toBe(false);
     const tenantRoute = readFileSync(join(base, "tenants/[id]/route.ts"), "utf8");
-    expect(tenantRoute).not.toMatch(/export async function (PATCH|DELETE)/);
+    expect(tenantRoute).toMatch(/export async function PATCH/);
+    expect(tenantRoute).not.toMatch(/export async function DELETE/);
+  });
+});
+
+describe("tenant selection form security", () => {
+  function form(jar: Jar | null, tenantId: string, csrf: string, options: { origin?: string | null; fetchSite?: string; next?: string } = {}): Request {
+    const headers = new Headers();
+    if (jar) headers.set("cookie", jar.cookie);
+    if (options.origin !== null) headers.set("origin", options.origin ?? APP_URL);
+    if (options.fetchSite) headers.set("sec-fetch-site", options.fetchSite);
+    return new Request(`${APP_URL}/api/tenants/select`, {
+      method: "POST", headers,
+      body: new URLSearchParams({ tenant: tenantId, csrf, next: options.next ?? "/onboarding" }),
+    });
+  }
+
+  it("switches only to an accessible tenant with a real session and form CSRF token", async () => {
+    const other = (await ensureTenant(db, { guildId: "900000000000000002", name: "Other", guildOwnerDiscordId: ADMIN })).tenant;
+    await upsertTenantMember(db, { tenantId: other.id, discordId: OWNER, role: "TENANT_VIEWER", grantedBy: ADMIN });
+    const owner = await login(OWNER);
+    const success = await handleTenantSelect(form(owner, other.id, owner.csrf), deps);
+    expect(success.status).toBe(303);
+    expect(cookieValue(success, "mg_tenant")).toBe(other.id);
+    expect(success.headers.get("location")).toBe("/onboarding");
+    expect((await handleTenantSelect(form(owner, other.id, "wrong"), deps)).status).toBe(403);
+    expect((await handleTenantSelect(form(null, other.id, owner.csrf), deps)).status).toBe(401);
+    const admin = await login(ADMIN);
+    expect((await handleTenantSelect(form(admin, other.id, admin.csrf), deps)).status).toBe(403);
+  });
+
+  it("accepts exact origin or browser-proven same-origin null/missing origin, only with CSRF", async () => {
+    const owner = await login(OWNER);
+    for (const origin of [null, "null"]) {
+      expect((await handleTenantSelect(form(owner, TEST_TENANT_ID, owner.csrf, { origin, fetchSite: "same-origin" }), deps)).status).toBe(303);
+      expect((await handleTenantSelect(form(owner, TEST_TENANT_ID, "wrong", { origin, fetchSite: "same-origin" }), deps)).status).toBe(403);
+      expect((await handleTenantSelect(form(owner, TEST_TENANT_ID, owner.csrf, { origin }), deps)).status).toBe(403);
+      expect((await handleTenantSelect(form(owner, TEST_TENANT_ID, owner.csrf, { origin, fetchSite: "cross-site" }), deps)).status).toBe(403);
+    }
+    expect((await handleTenantSelect(form(owner, TEST_TENANT_ID, owner.csrf, { origin: "https://evil.example", fetchSite: "same-origin" }), deps)).status).toBe(403);
+  });
+
+  it("does not redirect form submissions to external or backslash destinations", async () => {
+    const owner = await login(OWNER);
+    for (const next of ["https://evil.example", "//evil.example", "/\\evil.example"]) {
+      const response = await handleTenantSelect(form(owner, TEST_TENANT_ID, owner.csrf, { next }), deps);
+      expect(response.status).toBe(303);
+      expect(response.headers.get("location")).toBe("/");
+    }
+  });
+});
+
+describe("platform tenant management", () => {
+  const path = `/api/platform/tenants/${TEST_TENANT_ID}`;
+  const payload = (action: string, extra: Record<string, unknown> = {}) => ({ action, confirmTenantId: TEST_TENANT_ID, reason: "Reviewed by operator", ...extra });
+  const patch = (jar: Jar, body: unknown, overrides: Partial<RequestOptions> = {}) => req(path, { method: "PATCH", cookie: jar.cookie, csrf: jar.csrf, body, ...overrides });
+
+  it("requires the configured owner, CSRF, same origin and exact target confirmation", async () => {
+    const owner = await login(OWNER);
+    const admin = await login(ADMIN);
+    expect((await handlePlatformTenantAction(patch(admin, payload("suspend")), deps, TEST_TENANT_ID)).status).toBe(403);
+    expect((await handlePlatformTenantAction(patch(owner, payload("suspend"), { csrf: "wrong" }), deps, TEST_TENANT_ID)).status).toBe(403);
+    expect((await handlePlatformTenantAction(patch(owner, payload("suspend"), { origin: "https://evil.example" }), deps, TEST_TENANT_ID)).status).toBe(403);
+    expect((await handlePlatformTenantAction(patch(owner, payload("suspend", { confirmTenantId: "00000000-0000-4000-8000-000000000099" })), deps, TEST_TENANT_ID)).status).toBe(400);
+    const authenticated = await services.auth.authenticate(decodeURIComponent(admin.cookie.slice("mg_session=".length)));
+    if (!authenticated) throw new Error("missing admin session");
+    const tenantSession = await services.auth.resolveTenant(authenticated, null);
+    const forgedDeps = { services, session: { ...tenantSession, isOwner: true } };
+    expect((await handlePlatformTenantAction(patch(admin, payload("suspend")), forgedDeps, TEST_TENANT_ID)).status).toBe(403);
+  });
+
+  it("suspends and reactivates with platform and tenant audit entries", async () => {
+    const owner = await login(OWNER);
+    expect((await handlePlatformTenantAction(patch(owner, payload("suspend")), deps, TEST_TENANT_ID)).status).toBe(200);
+    const row = await testDb.handle.pool.query<{ status: string }>("SELECT status FROM tenants WHERE id = $1", [TEST_TENANT_ID]);
+    expect(row.rows[0]?.status).toBe("suspended");
+    expect((await handlePlatformTenantAction(patch(owner, payload("reactivate")), deps, TEST_TENANT_ID)).status).toBe(200);
+    expect((await testDb.handle.pool.query<{ status: string }>("SELECT status FROM tenants WHERE id = $1", [TEST_TENANT_ID])).rows[0]?.status).toBe("active");
+    const audit = await testDb.handle.pool.query<{ tenant_id: string | null; action: string; actor_id: string }>("SELECT tenant_id, action, actor_id FROM audit_logs WHERE action LIKE 'platform.tenant.%' ORDER BY created_at");
+    expect(audit.rows).toEqual([
+      { tenant_id: null, action: "platform.tenant.suspend", actor_id: OWNER },
+      { tenant_id: null, action: "platform.tenant.reactivate", actor_id: OWNER },
+    ]);
+    expect((await testDb.handle.pool.query("SELECT id FROM tenant_audit_logs WHERE tenant_id = $1 AND action LIKE 'platform.tenant.%'", [TEST_TENANT_ID])).rowCount).toBe(2);
+  });
+
+  it("changes only the confirmed tenant and rejects invalid or conflicting actions", async () => {
+    const other = await ensureTenant(db, { guildId: "900000000000000002", name: "Other", guildOwnerDiscordId: ADMIN });
+    const owner = await login(OWNER);
+    const otherPath = `/api/platform/tenants/${other.tenant.id}`;
+    const actOther = (body: unknown) => handlePlatformTenantAction(req(otherPath, { method: "PATCH", cookie: owner.cookie, csrf: owner.csrf, body }), deps, other.tenant.id);
+    expect((await actOther({ action: "suspend", confirmTenantId: other.tenant.id, reason: "Reviewed change" })).status).toBe(200);
+    expect((await actOther({ action: "suspend", confirmTenantId: other.tenant.id, reason: "Reviewed change" })).status).toBe(409);
+    const statuses = await testDb.handle.pool.query<{ id: string; status: string }>("SELECT id, status FROM tenants WHERE id = ANY($1::uuid[])", [[TEST_TENANT_ID, other.tenant.id]]);
+    expect(statuses.rows.find((row) => row.id === TEST_TENANT_ID)?.status).toBe("active");
+    expect(statuses.rows.find((row) => row.id === other.tenant.id)?.status).toBe("suspended");
+    expect((await handlePlatformTenantAction(patch(owner, payload("set_override", { feature: "no.such.feature", enabled: true, limitValue: 0, expiresAt: null })), deps, TEST_TENANT_ID)).status).toBe(400);
+    expect((await handlePlatformTenantAction(patch(owner, payload("set_override", { feature: "minecraft.servers", enabled: true, limitValue: -1, expiresAt: null })), deps, TEST_TENANT_ID)).status).toBe(400);
+    expect((await handlePlatformTenantAction(patch(owner, payload("assign_plan", { planId: "00000000-0000-4000-8000-000000000099", trial: true, expiresAt: null })), deps, TEST_TENANT_ID)).status).toBe(400);
+    expect((await handlePlatformTenantAction(patch(owner, payload("set_override", { feature: "minecraft.servers", enabled: true, limitValue: 1, expiresAt: "2000-01-01T00:00:00Z" })), deps, TEST_TENANT_ID)).status).toBe(400);
+  });
+
+  it("rolls back status and both audit entries if tenant audit insertion fails", async () => {
+    const owner = await login(OWNER);
+    await testDb.handle.pool.query(`CREATE FUNCTION test_fail_tenant_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'simulated failure'; END $$`);
+    await testDb.handle.pool.query("CREATE TRIGGER test_fail_tenant_audit BEFORE INSERT ON tenant_audit_logs FOR EACH ROW EXECUTE FUNCTION test_fail_tenant_audit()");
+    try {
+      expect((await handlePlatformTenantAction(patch(owner, payload("suspend")), deps, TEST_TENANT_ID)).status).toBe(500);
+      expect((await testDb.handle.pool.query<{ status: string }>("SELECT status FROM tenants WHERE id = $1", [TEST_TENANT_ID])).rows[0]?.status).toBe("active");
+      expect((await testDb.handle.pool.query("SELECT id FROM audit_logs WHERE action = 'platform.tenant.suspend'")).rowCount).toBe(0);
+      expect((await testDb.handle.pool.query("SELECT id FROM tenant_audit_logs WHERE action = 'platform.tenant.suspend'")).rowCount).toBe(0);
+    } finally {
+      await testDb.handle.pool.query("DROP TRIGGER test_fail_tenant_audit ON tenant_audit_logs");
+      await testDb.handle.pool.query("DROP FUNCTION test_fail_tenant_audit()");
+    }
+  });
+
+  it("assigns a manual plan and applies and removes a tenant-specific override with audit history", async () => {
+    const owner = await login(OWNER);
+    const plan = await testDb.handle.pool.query<{ id: string }>("INSERT INTO plans (code, name, created_by) VALUES ('custom-test', 'Custom', $1) RETURNING id", [OWNER]);
+    const planId = plan.rows[0]!.id;
+    expect((await handlePlatformTenantAction(patch(owner, payload("assign_plan", { planId, trial: true, expiresAt: new Date(Date.now() + 86400000).toISOString() })), deps, TEST_TENANT_ID)).status).toBe(200);
+    const history = await testDb.handle.pool.query<{ status: string; source: string }>("SELECT status, source FROM tenant_subscriptions WHERE tenant_id = $1 ORDER BY created_at", [TEST_TENANT_ID]);
+    expect(history.rows).toEqual([{ status: "canceled", source: "default" }, { status: "trialing", source: "manual" }]);
+    expect((await handlePlatformTenantAction(patch(owner, payload("set_override", { feature: "minecraft.servers", enabled: true, limitValue: 10, expiresAt: null })), deps, TEST_TENANT_ID)).status).toBe(200);
+    expect((await services.entitlements.resolve(TEST_TENANT_ID)).entitlements["minecraft.servers"]).toMatchObject({ enabled: true, limitValue: 10, source: "override" });
+    expect((await handlePlatformTenantAction(patch(owner, payload("remove_override", { feature: "minecraft.servers" })), deps, TEST_TENANT_ID)).status).toBe(200);
+    expect((await services.entitlements.resolve(TEST_TENANT_ID)).entitlements["minecraft.servers"].source).not.toBe("override");
+    expect((await testDb.handle.pool.query("SELECT id FROM audit_logs WHERE action IN ('platform.tenant.assign_plan', 'platform.tenant.set_override', 'platform.tenant.remove_override')")).rowCount).toBe(3);
   });
 });
 

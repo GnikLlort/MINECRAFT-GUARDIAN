@@ -16,6 +16,8 @@ import {
   listDueServers,
   listDueTemporaryRoles,
   getServerTenantScope,
+  getTenantById,
+  requireTenantId,
   listExpiredQuarantines,
   pruneExpiredOAuthStates,
   pruneExpiredSessions,
@@ -27,6 +29,7 @@ import {
   writeAuditLog,
   type Database,
 } from "@guardian/database";
+import { EntitlementService } from "@guardian/permissions";
 import { isDue, type MinecraftMonitor } from "@guardian/minecraft";
 import { pruneNotificationDeliveries, type NotificationDispatcher, type NotificationService } from "@guardian/notifications";
 import type { VerificationService } from "@guardian/security";
@@ -115,6 +118,7 @@ export async function dispatchMinecraftChecks(deps: JobDependencies): Promise<Re
   let queued = 0;
   let maintenance = { started: 0, ended: 0, skipped: 0 };
   const outcome = await forEachTenant(deps, async (tenant) => {
+    if (!(await new EntitlementService(deps.db).hasFeature(tenant.id, "minecraft.monitoring"))) return;
     const due = await listDueServers(deps.db, now);
     servers += due.length;
     for (const server of due) {
@@ -152,6 +156,10 @@ export async function runMinecraftCheck(
       ? { tenantId: payload.tenantId, guildId: payload.guildId }
       : await getServerTenantScope(deps.db, payload.serverId);
   if (!scope) return { serverId: payload.serverId, skipped: true };
+  const tenant = await getTenantById(deps.db, scope.tenantId);
+  if (!tenant || tenant.guildId !== scope.guildId || !(await new EntitlementService(deps.db).hasFeature(tenant.id, "minecraft.monitoring"))) {
+    return { serverId: payload.serverId, skipped: true };
+  }
   return runWithTenant(scope, async () => {
     const outcome = await deps.monitor.checkServer(payload.serverId);
     if (!outcome) return { serverId: payload.serverId, skipped: true };
@@ -368,7 +376,6 @@ export async function expireCommunity(deps: JobDependencies): Promise<Record<str
 /** Retention of operational data that has no dashboard setting. The audit log is never pruned. */
 export const RETENTION = {
   notificationsDays: 30,
-  minecraftChecksDays: 90,
 } as const;
 
 /** Global retention: sessions and OAuth states are not tenant-owned. */
@@ -383,6 +390,12 @@ export async function pruneData(deps: JobDependencies): Promise<Record<string, u
   const now = currentTime(deps);
   // Security retention is configurable per tenant from the dashboard.
   const retention = await deps.verification.configService.get("retention");
+  const tenantId = await requireTenantId(deps.db);
+  const resolved = await new EntitlementService(deps.db).resolve(tenantId);
+  const history = resolved.entitlements["minecraft.history_days"];
+  // Disabled, unlimited, missing or invalid retention never causes deletion.
+  const historyDays = history.enabled && Number.isSafeInteger(history.limitValue) && (history.limitValue ?? 0) > 0
+    ? history.limitValue : null;
   const results = {
     notifications: await pruneNotificationDeliveries(
       deps.db,
@@ -396,7 +409,7 @@ export async function pruneData(deps: JobDependencies): Promise<Record<string, u
       deps.db,
       new Date(now.getTime() - retention.securityEventsDays * DAY_MS),
     ),
-    minecraftChecks: await deps.monitor.pruneHistory(RETENTION.minecraftChecksDays),
+    minecraftChecks: historyDays === null ? 0 : await deps.monitor.pruneHistory(historyDays),
   };
   await writeAuditLog(deps.db, {
     actorId: SYSTEM_ACTOR,

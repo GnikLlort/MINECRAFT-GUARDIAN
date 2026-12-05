@@ -16,7 +16,8 @@
     "@guardian/shared": "workspace:*",
     "@guardian/database": "workspace:*",
     "@guardian/notifications": "workspace:*",
-    "drizzle-orm": "0.45.4"
+    "drizzle-orm": "0.45.4",
+    "@guardian/permissions": "workspace:*"
   },
   "devDependencies": {}
 }

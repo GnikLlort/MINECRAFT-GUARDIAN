@@ -88,14 +88,6 @@ export default async function DashboardLayout({ children }: { children: ReactNod
                 {item.label}
               </Link>
             ))}
-            {session.isOwner && (
-              <Link
-                href="/platform"
-                className="rounded-lg px-3 py-1.5 text-sm text-amber-300 hover:bg-slate-800"
-              >
-                Platform
-              </Link>
-            )}
           </nav>
           <div className="ml-auto flex items-center gap-3">
             <span className="hidden text-sm text-slate-300 sm:inline">

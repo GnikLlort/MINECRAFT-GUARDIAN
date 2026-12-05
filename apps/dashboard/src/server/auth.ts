@@ -203,7 +203,11 @@ export class AuthService {
       await this.audit("auth.login", null, "failure", { reason: "oauth_error", stateId: stateRow.id });
       throw error;
     } finally {
-      if (token) await oauth.revokeToken(token.accessToken);
+      if (token) {
+        await oauth.revokeToken(token.accessToken).catch(() => {
+          logger.warn({ stateId: stateRow.id }, "Discord token revocation failed");
+        });
+      }
     }
 
     const user = await upsertDiscordUser(db, {
@@ -334,7 +338,11 @@ export class AuthService {
       });
       throw error;
     } finally {
-      if (accessToken) await oauth.revokeToken(accessToken.accessToken).catch(() => undefined);
+      if (accessToken) {
+        await oauth.revokeToken(accessToken.accessToken).catch(() => {
+          this.options.logger.warn({ stateId: stateRow.id }, "Discord token revocation failed");
+        });
+      }
     }
   }
 

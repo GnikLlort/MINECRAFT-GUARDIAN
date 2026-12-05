@@ -133,6 +133,7 @@ export async function listServers(
  * and re-enters each server's tenant scope before acting on it.
  */
 export async function listDueServers(db: Database, now = new Date()): Promise<MinecraftServerRow[]> {
+  const tenantId = await requireTenantId(db);
   return db
     .select({ server: minecraftServers })
     .from(minecraftServers)
@@ -140,7 +141,9 @@ export async function listDueServers(db: Database, now = new Date()): Promise<Mi
     .where(
       and(
         eq(tenants.status, "active"),
+        eq(minecraftServers.tenantId, tenantId),
         eq(minecraftServers.enabled, true),
+        eq(minecraftServers.edition, "java"),
         isNull(minecraftServers.deletedAt),
         sql`(${minecraftServers.lastCheckAt} IS NULL OR ${minecraftServers.lastCheckAt} <= ${new Date(now.getTime() - 1000)})`,
       ),
@@ -307,9 +310,10 @@ export async function summariseChecks(db: Database, serverId: string, since?: Da
   };
 }
 
-/** Retention job across every tenant; must run in the platform scope. */
+/** Delete only the active tenant’s checks. */
 export async function deleteChecksOlderThan(db: Database, cutoff: Date): Promise<number> {
-  const rows = await db.delete(serverChecks).where(lte(serverChecks.checkedAt, cutoff)).returning({ id: serverChecks.id });
+  const tenantId = await requireTenantId(db);
+  const rows = await db.delete(serverChecks).where(and(eq(serverChecks.tenantId, tenantId), lte(serverChecks.checkedAt, cutoff))).returning({ id: serverChecks.id });
   return rows.length;
 }
 

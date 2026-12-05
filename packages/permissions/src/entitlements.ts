@@ -5,7 +5,7 @@ import {
   getTenantById,
   listTenantEntitlementOverrides,
   minecraftServers,
-  type Database,
+  type DbExecutor,
   type PlanWithEntitlements,
   type TenantSubscriptionRow,
 } from "@guardian/database";
@@ -80,7 +80,7 @@ export class PlanLimitError extends AppError {
  * plan; otherwise the built-in `free` plan; otherwise the feature is off.
  */
 export class EntitlementService {
-  constructor(private readonly db: Database) {}
+  constructor(private readonly db: DbExecutor) {}
 
   async resolve(tenantId: string): Promise<TenantEntitlements> {
     const tenant = await getTenantById(this.db, tenantId);
@@ -159,7 +159,7 @@ export class EntitlementService {
 
   async assertFeature(tenantId: string, feature: FeatureKey): Promise<void> {
     const resolved = await this.resolve(tenantId);
-    if (resolved.tenantStatus === "suspended") {
+    if (resolved.tenantStatus !== "active") {
       throw new AppError("FORBIDDEN", "This server is suspended", { expose: true });
     }
     if (!resolved.entitlements[feature].enabled) {
@@ -193,6 +193,14 @@ export class EntitlementService {
       });
     }
     const slots = resolved.entitlements["minecraft.servers"];
+    if (resolved.tenantStatus !== "active") {
+      throw new AppError("FORBIDDEN", "This server is not active", { expose: true });
+    }
+    if (!slots.enabled) {
+      throw new PlanLimitError("Minecraft server slots are not included in the server's plan", {
+        feature: "minecraft.servers", plan: resolved.plan?.code ?? null,
+      });
+    }
     if (slots.limitValue === null) return;
     const used = await this.countMinecraftServers(tenantId);
     if (used >= slots.limitValue) {
