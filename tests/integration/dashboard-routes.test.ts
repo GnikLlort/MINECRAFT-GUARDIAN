@@ -121,6 +121,7 @@ import {
   handlePlatformTenants,
 } from "../../apps/dashboard/src/server/routes/tenants.js";
 import { handlePlatformTenantAction } from "../../apps/dashboard/src/server/routes/platform-actions.js";
+import { handleTenantSelect } from "../../apps/dashboard/src/server/routes/tenant-select.js";
 import { FakeDiscordGateway } from "../helpers/fake-discord.js";
 import { runWithTenant, tenantMembers, upsertTenantMember } from "@guardian/database";
 import { TEST_TENANT_ID, createTestDatabase, type TestDatabase } from "../helpers/postgres.js";
@@ -2124,6 +2125,53 @@ describe("platform console", () => {
     const tenantRoute = readFileSync(join(base, "tenants/[id]/route.ts"), "utf8");
     expect(tenantRoute).toMatch(/export async function PATCH/);
     expect(tenantRoute).not.toMatch(/export async function DELETE/);
+  });
+});
+
+describe("tenant selection form security", () => {
+  function form(jar: Jar | null, tenantId: string, csrf: string, options: { origin?: string | null; fetchSite?: string; next?: string } = {}): Request {
+    const headers = new Headers();
+    if (jar) headers.set("cookie", jar.cookie);
+    if (options.origin !== null) headers.set("origin", options.origin ?? APP_URL);
+    if (options.fetchSite) headers.set("sec-fetch-site", options.fetchSite);
+    return new Request(`${APP_URL}/api/tenants/select`, {
+      method: "POST", headers,
+      body: new URLSearchParams({ tenant: tenantId, csrf, next: options.next ?? "/onboarding" }),
+    });
+  }
+
+  it("switches only to an accessible tenant with a real session and form CSRF token", async () => {
+    const other = (await ensureTenant(db, { guildId: "900000000000000002", name: "Other", guildOwnerDiscordId: ADMIN })).tenant;
+    await upsertTenantMember(db, { tenantId: other.id, discordId: OWNER, role: "TENANT_VIEWER", grantedBy: ADMIN });
+    const owner = await login(OWNER);
+    const success = await handleTenantSelect(form(owner, other.id, owner.csrf), deps);
+    expect(success.status).toBe(303);
+    expect(cookieValue(success, "mg_tenant")).toBe(other.id);
+    expect(success.headers.get("location")).toBe("/onboarding");
+    expect((await handleTenantSelect(form(owner, other.id, "wrong"), deps)).status).toBe(403);
+    expect((await handleTenantSelect(form(null, other.id, owner.csrf), deps)).status).toBe(401);
+    const admin = await login(ADMIN);
+    expect((await handleTenantSelect(form(admin, other.id, admin.csrf), deps)).status).toBe(403);
+  });
+
+  it("accepts exact origin or browser-proven same-origin null/missing origin, only with CSRF", async () => {
+    const owner = await login(OWNER);
+    for (const origin of [null, "null"]) {
+      expect((await handleTenantSelect(form(owner, TEST_TENANT_ID, owner.csrf, { origin, fetchSite: "same-origin" }), deps)).status).toBe(303);
+      expect((await handleTenantSelect(form(owner, TEST_TENANT_ID, "wrong", { origin, fetchSite: "same-origin" }), deps)).status).toBe(403);
+      expect((await handleTenantSelect(form(owner, TEST_TENANT_ID, owner.csrf, { origin }), deps)).status).toBe(403);
+      expect((await handleTenantSelect(form(owner, TEST_TENANT_ID, owner.csrf, { origin, fetchSite: "cross-site" }), deps)).status).toBe(403);
+    }
+    expect((await handleTenantSelect(form(owner, TEST_TENANT_ID, owner.csrf, { origin: "https://evil.example", fetchSite: "same-origin" }), deps)).status).toBe(403);
+  });
+
+  it("does not redirect form submissions to external or backslash destinations", async () => {
+    const owner = await login(OWNER);
+    for (const next of ["https://evil.example", "//evil.example", "/\\evil.example"]) {
+      const response = await handleTenantSelect(form(owner, TEST_TENANT_ID, owner.csrf, { next }), deps);
+      expect(response.status).toBe(303);
+      expect(response.headers.get("location")).toBe("/");
+    }
   });
 });
 

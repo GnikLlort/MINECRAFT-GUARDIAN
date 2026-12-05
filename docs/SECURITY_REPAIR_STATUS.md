@@ -24,11 +24,11 @@ This is a partial repair, not an assurance that the application is safe for a pu
 
 Commands run from the repository root using the Corepack pnpm 12.26.0 shim. These are local results, not CI results.
 
-- `pnpm typecheck`: passed after the page scoping and installation-status changes.
+- `pnpm typecheck`: passed after the tenant selection form security fix.
 - `pnpm test:unit`: **227 passed**, 14 files, after the page scoping and installation-status changes.
 - `pnpm test:integration`: **359 passed**, 23 files, including direct installation-status mocks and nested guild-scope checks. An earlier run had 358 passed and 1 failed because a backup test compared a fixed fixture time to the changing wall clock. Its assertion and file mtime were made deterministic, and the full suite reran successfully. Tests use embedded PostgreSQL and do not prove the actual application role or protect against forged custom settings.
-- `pnpm build`: passed after the page scoping and installation-status changes, before the test-only backup fixture correction.
-- `pnpm exec vitest run --project integration tests/integration/dashboard-routes.test.ts`: **63 passed** in the earlier owner UI pass, including owner denial, forged owner flag, confirmation, origin/CSRF, two-tenant targeting, audit rollback and plan/override tests.
+- `pnpm build`: passed after the tenant selection form security fix.
+- Latest targeted integration: `pnpm exec vitest run --project integration tests/integration/dashboard-routes.test.ts` passed **66 tests**, including authenticated tenant selection, form CSRF and origin/Fetch Metadata rejection. Latest targeted HTTP/request unit tests: **31 passed**. The full unit and integration suites above were run before the tenant selection form change; the form has not been tested against a live browser.
 - Earlier targeted Java/network tests: **52 passed**; earlier Minecraft/worker/auth integration run: **55 passed**, before owner endpoint changes.
 - Earlier `pnpm format:check`: failed on 123 files, including widespread pre-existing differences. No repository-wide reformat was applied.
 - No live Discord installation, network penetration test, payment integration, real Ubuntu deployment, restricted production application role, or independently reviewed security assessment was exercised.
