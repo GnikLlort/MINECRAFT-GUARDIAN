@@ -1,6 +1,8 @@
 import { createConnection, type Socket } from "node:net";
 import { promises as dns } from "node:dns";
 import { PingError, type PingOptions, type PingResult } from "./types.js";
+import { resolvePublicAddress, validateHost, validatePort, withDnsTimeout } from "./network.js";
+import { isIP } from "node:net";
 
 const MAX_RESPONSE_BYTES = 1_048_576;
 const MAX_FAVICON_LENGTH = 65_536;
@@ -193,7 +195,7 @@ export function descriptionColour(value: unknown): string | null {
 /* ---------------------------------- SRV ----------------------------------- */
 
 async function defaultLookupSrv(host: string): Promise<{ target: string; port: number }[]> {
-  const records = await dns.resolveSrv(`_minecraft._tcp.${host}`);
+  const records = await dns.resolveSrv(`_minecraft._tcp.${host}.`);
   // Lower priority first; weight breaks ties (RFC 2782).
   return records
     .slice()
@@ -239,32 +241,53 @@ function toInt(value: unknown): number | null {
  */
 export async function pingJava(options: PingOptions): Promise<PingResult> {
   const started = performance.now();
-  let host = options.host;
+  let host = validateHost(options.host);
   let port = options.port;
+  validatePort(port);
+  if (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 30_000) {
+    throw new PingError("timeout", "Invalid Minecraft monitoring timeout");
+  }
+  const dnsTimeoutMs = Math.min(options.timeoutMs, 5_000);
 
-  if (options.srv !== false) {
+  if (options.srv !== false && (!isIP(host) || options.lookupSrv)) {
     const lookup = options.lookupSrv ?? defaultLookupSrv;
+    let records: { target: string; port: number }[];
     try {
-      const records = await lookup(options.host);
-      const first = records[0];
-      if (first) {
-        host = first.target.replace(/\.$/, "");
-        port = first.port;
+      records = await withDnsTimeout(lookup(host), dnsTimeoutMs);
+    } catch (error) {
+      // Only an absent record permits fallback. DNS outages and timeouts fail
+      // closed instead of silently routing to a different endpoint.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENODATA" && code !== "ENOTFOUND") {
+        throw new PingError("dns", "Minecraft SRV lookup failed");
       }
-    } catch {
-      // No SRV record (or DNS does not support it): use the address as given.
+      records = [];
+    }
+    const first = records[0];
+    if (first) {
+      host = validateHost(first.target);
+      port = first.port;
+      validatePort(port);
     }
   }
 
-  const socket = createConnection({ host, port });
+  // Pin the connection to a validated numeric IP; passing a hostname to
+  // createConnection would perform a second, potentially rebinding lookup.
+  const address = await resolvePublicAddress(host, dnsTimeoutMs);
+  const socket = createConnection({ host: address, port, family: isIP(address) as 4 | 6 });
   socket.setTimeout(options.timeoutMs);
 
   const statusPromise = new Promise<{ json: string; latencyMs: number }>((resolve, reject) => {
     let buffer = Buffer.alloc(0);
     let settled = false;
+    const deadline = setTimeout(() => {
+      socket.destroy();
+      finish(() => reject(new PingError("timeout", "Minecraft status request timed out")));
+    }, options.timeoutMs);
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
+      clearTimeout(deadline);
       fn();
     };
 
@@ -337,7 +360,7 @@ export async function pingJava(options: PingOptions): Promise<PingResult> {
       const code = error.code;
       if (code === "ECONNREFUSED") finish(() => reject(new PingError("connect_refused", "Connection refused")));
       else if (code === "ENOTFOUND" || code === "EAI_AGAIN") finish(() => reject(new PingError("dns", `Host not found: ${host}`)));
-      else finish(() => reject(new PingError("network", error.message, { cause: error })));
+      else finish(() => reject(new PingError("network", "Minecraft server connection failed", { cause: error })));
     });
 
     socket.on("close", () => {

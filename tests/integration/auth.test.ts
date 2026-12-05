@@ -34,6 +34,7 @@ interface OAuthBehaviour {
   /** When set, the token endpoint answers with this status. */
   tokenStatus: number;
   revoked: string[];
+  revokeFailure?: "network" | "http";
 }
 
 let testDb: TestDatabase;
@@ -77,6 +78,8 @@ beforeEach(async () => {
         });
       }
       if (url.endsWith("/oauth2/token/revoke")) {
+        if (oauth.revokeFailure === "network") throw new Error("sensitive access-token");
+        if (oauth.revokeFailure === "http") return json({}, 503);
         oauth.revoked.push(String((init?.body as URLSearchParams).get("token")));
         return json({}, 200);
       }
@@ -194,13 +197,16 @@ describe("completeLogin", () => {
     expect(audits[0]).toMatchObject({ actorId: SUPPORT, result: "success" });
   });
 
-  it("preserves a successful login when token revocation throws", async () => {
+  it.each(["network", "http"] as const)("preserves login and logs safely when revocation fails (%s)", async (failure) => {
     await authz.assignRole({ discordId: SUPPORT, role: "SUPPORT", assignedBy: OWNER });
-    const client = (auth as unknown as { options: { oauth: DiscordOAuthClient } }).options.oauth;
-    vi.spyOn(client, "revokeToken").mockRejectedValue(new Error("failure with sensitive details"));
+    oauth.revokeFailure = failure;
+    const warning = vi.spyOn(logger, "warn");
     const result = await login();
     expect(result.session.session.discordId).toBe(SUPPORT);
     expect(await auth.authenticate(result.sessionToken)).not.toBeNull();
+    expect(warning).toHaveBeenCalledWith(expect.objectContaining({ stateId: expect.any(String) }), "Discord token revocation failed");
+    expect(JSON.stringify(warning.mock.calls)).not.toContain("access-token");
+    warning.mockRestore();
   });
 
   it("lets the owner in through the tenant membership, not the owner flag", async () => {

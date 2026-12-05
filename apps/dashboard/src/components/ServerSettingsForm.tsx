@@ -176,6 +176,7 @@ export function ServerSettingsForm({ server, channels }: { server: ServerSetting
 
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
         <h2 className="text-sm font-semibold tracking-wide text-slate-300 uppercase">Server</h2>
+        {server.edition === "bedrock" && <p className="mt-2 text-sm text-amber-300">This legacy server is not monitored. Its configuration and history are preserved; only Java Edition is supported.</p>}
         <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label className="flex flex-col gap-1 text-xs text-slate-400">
             Name
@@ -193,7 +194,7 @@ export function ServerSettingsForm({ server, channels }: { server: ServerSetting
             Edition
             <select className={inputClass} value={form.edition} onChange={(event) => patch({ edition: event.target.value as ServerSettings["edition"] })}>
               <option value="java">Java</option>
-              <option value="bedrock">Bedrock</option>
+              {server.edition === "bedrock" && <option value="bedrock" disabled>Unsupported legacy edition</option>}
             </select>
           </label>
           <label className="flex flex-col gap-1 text-xs text-slate-400">
@@ -201,8 +202,7 @@ export function ServerSettingsForm({ server, channels }: { server: ServerSetting
             <select className={inputClass} value={form.transport} onChange={(event) => patch({ transport: event.target.value as ServerSettings["transport"] })}>
               <option value="auto">Automatic</option>
               <option value="tcp">TCP (Java)</option>
-              <option value="raknet">RakNet (Bedrock)</option>
-              <option value="nethernet">NetherNet (Bedrock)</option>
+              {server.edition === "bedrock" && server.transport !== "auto" && server.transport !== "tcp" && <option value={server.transport} disabled>Unsupported legacy transport</option>}
             </select>
           </label>
           <label className="flex flex-col gap-1 text-xs text-slate-400">

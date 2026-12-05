@@ -110,15 +110,14 @@ export const minecraftCommand: CommandDefinition = {
         text("edition", "Server edition", {
           choices: [
             { name: "java", value: "java" },
-            { name: "bedrock", value: "bedrock" },
           ],
         }),
-        integer("port", "Port (default: 25565 for Java, 19132 for Bedrock)", { required: false, minValue: 1, maxValue: 65_535 }),
+        integer("port", "Port (default: 25565)", { required: false, minValue: 1, maxValue: 65_535 }),
       ],
       schema: z.object({
         name: z.string().min(2).max(64),
         address: z.string().min(1).max(253),
-        edition: z.enum(["java", "bedrock"]),
+        edition: z.literal("java"),
         port: z.number().int().min(1).max(65_535).optional(),
       }),
       execute: async (ctx, input, io) => {

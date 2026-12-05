@@ -338,7 +338,11 @@ export class AuthService {
       });
       throw error;
     } finally {
-      if (accessToken) await oauth.revokeToken(accessToken.accessToken).catch(() => undefined);
+      if (accessToken) {
+        await oauth.revokeToken(accessToken.accessToken).catch(() => {
+          this.options.logger.warn({ stateId: stateRow.id }, "Discord token revocation failed");
+        });
+      }
     }
   }
 

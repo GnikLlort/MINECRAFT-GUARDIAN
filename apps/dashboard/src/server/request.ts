@@ -79,6 +79,8 @@ export function enforceRateLimit(limiter: SlidingWindowRateLimiter, key: string)
 
 /** Rate limiters for authenticated mutations, keyed by session and address. */
 export const mutationRateLimiters = {
+  /** Privileged platform changes are limited independently of tenant traffic. */
+  platform: new SlidingWindowRateLimiter(60_000, 30),
   /** Saving or resetting notification routes: sixty per minute. */
   notifications: new SlidingWindowRateLimiter(60_000, 60),
   /** Test notifications: ten per minute, because each one posts to Discord. */

@@ -14,7 +14,6 @@ export function NewServerForm() {
   const [name, setName] = useState("");
   const [address, setAddress] = useState("");
   const [port, setPort] = useState("");
-  const [edition, setEdition] = useState<"java" | "bedrock">("java");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -26,7 +25,7 @@ export function NewServerForm() {
         body: {
           name,
           address,
-          edition,
+          edition: "java",
           ...(port.trim() === "" ? {} : { port: Number(port) }),
         },
       });
@@ -54,13 +53,6 @@ export function NewServerForm() {
       <label className="flex flex-col gap-1 text-xs text-slate-400">
         Port (optional)
         <input className={`${inputClass} w-28`} type="number" min={1} max={65535} value={port} onChange={(event) => setPort(event.target.value)} />
-      </label>
-      <label className="flex flex-col gap-1 text-xs text-slate-400">
-        Edition
-        <select className={inputClass} value={edition} onChange={(event) => setEdition(event.target.value as "java" | "bedrock")}>
-          <option value="java">Java</option>
-          <option value="bedrock">Bedrock</option>
-        </select>
       </label>
       <button
         type="button"

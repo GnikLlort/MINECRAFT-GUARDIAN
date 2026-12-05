@@ -7,11 +7,13 @@ import { requirePageSession } from "@/server/page";
 
 export const dynamic = "force-dynamic";
 
-export default async function PlatformPage() {
+export default async function PlatformPage({ searchParams }: { searchParams: Promise<{ page?: string }> }) {
+  const rawPage = Number((await searchParams).page ?? 1);
+  const page = Number.isSafeInteger(rawPage) && rawPage > 0 && rawPage <= 100000 ? rawPage : 1;
   const { session, services } = await requirePageSession("/platform", { requireTenant: false });
   if (!session.isOwner) redirect("/servers");
   const db = services.database.db;
-  const { items, total } = await listTenants(db, { page: 1, pageSize: 50 });
+  const { items, total } = await listTenants(db, { page, pageSize: 50 });
   const rows = await Promise.all(
     items.map(async (tenant) => {
       const [resolved, usage] = await Promise.all([
@@ -29,16 +31,19 @@ export default async function PlatformPage() {
       };
     }),
   );
-  const active = rows.filter((row) => !row.suspended).length;
-  const suspended = rows.filter((row) => row.suspended).length;
+  const [activeResult, suspendedResult] = await Promise.all([
+    listTenants(db, { status: "active", page: 1, pageSize: 1 }),
+    listTenants(db, { status: "suspended", page: 1, pageSize: 1 }),
+  ]);
+  const active = activeResult.total;
+  const suspended = suspendedResult.total;
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-semibold text-slate-100">Platform console</h1>
         <p className="text-sm text-slate-400">
-          Read-only monitoring of every Discord server: plan, usage, status and audit. Visible only to the
-          immutable platform owner; nothing here changes a server or acts inside it.
+          Platform overview and tenant controls, available only to the configured platform owner.
         </p>
       </div>
 
@@ -87,8 +92,10 @@ export default async function PlatformPage() {
                   <td className="px-3 py-2">
                     {isSuspended ? (
                       <Badge tone="danger">Suspended</Badge>
-                    ) : (
+                    ) : tenant.status === "active" ? (
                       <Badge tone="success">Active</Badge>
+                    ) : (
+                      <Badge>{tenant.status}</Badge>
                     )}
                     {!tenant.botInstalled && <Badge tone="warning">Bot missing</Badge>}
                   </td>
@@ -109,6 +116,11 @@ export default async function PlatformPage() {
               ))}
             </tbody>
           </table>
+        </div>
+        <div className="mt-4 flex items-center gap-4 text-sm text-slate-400">
+          {page > 1 && <Link href={`/platform?page=${page - 1}`} className="text-sky-400 hover:underline">Previous</Link>}
+          <span>Page {page}</span>
+          {page * 50 < total && <Link href={`/platform?page=${page + 1}`} className="text-sky-400 hover:underline">Next</Link>}
         </div>
       </Card>
     </div>

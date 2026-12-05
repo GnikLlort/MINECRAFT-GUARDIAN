@@ -164,7 +164,7 @@ describe("getCurrentGuildMember", () => {
 });
 
 describe("revokeToken", () => {
-  it("posts the token and ignores failures", async () => {
+  it("posts the token and reports failures without exposing credentials", async () => {
     await client().revokeToken("access");
     expect(calls[0]?.url).toBe(DISCORD_OAUTH_REVOKE_URL);
     const body = calls[0]?.init?.body as URLSearchParams;
@@ -174,6 +174,8 @@ describe("revokeToken", () => {
     handler = () => {
       throw new TypeError("fetch failed");
     };
-    await expect(client().revokeToken("access")).resolves.toBeUndefined();
+    await expect(client().revokeToken("access")).rejects.toThrow("Discord token revocation was unreachable");
+    handler = () => json({ error: "access" }, 500);
+    await expect(client().revokeToken("access")).rejects.toThrow("Discord token revocation failed with status 500");
   });
 });

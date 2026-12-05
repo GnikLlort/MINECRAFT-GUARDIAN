@@ -1,5 +1,7 @@
 # Deployment on a native Ubuntu VPS
 
+> **Security status:** Do not deploy this revision as a public multi-tenant SaaS. Critical isolation and Discord installation issues remain; see [SECURITY_REPAIR_STATUS.md](SECURITY_REPAIR_STATUS.md). The instructions below are an operational reference, not a production-readiness certification.
+
 This is the supported production deployment: Ubuntu 24.04 LTS (or 22.04), Node
 24 LTS, pnpm, PostgreSQL and systemd. **Docker is not required.** The Compose
 files under `infrastructure/docker/` remain in the repository for development
@@ -14,13 +16,24 @@ Everything runs as the unprivileged `guardian` user from `/opt/guardian`:
 | `guardian-owner.service`     | one-shot: bootstraps the immutable owner and the legacy tenant |
 | `guardian-bot.service`       | Discord gateway bot (one process, one runtime per guild)       |
 | `guardian-worker.service`    | pg-boss worker: Minecraft checks, expiry, retries, backups     |
-| `guardian-dashboard.service` | Next.js dashboard on `127.0.0.1:3000`                          |
+| `guardian-dashboard.service` | Next.js dashboard currently binds `0.0.0.0:3000`                          |
 
-A reverse proxy terminates TLS in front of the dashboard. Caddy and nginx
+The current dashboard start script binds `0.0.0.0:3000`; firewall that port from external access and use a local reverse proxy. The script currently hardcodes the host and port. A reverse proxy terminates TLS in front of the dashboard. Caddy and nginx
 examples are at the end of this document; any proxy that sets `X-Forwarded-For`
 and forwards WebSocket-free HTTP works.
 
 ---
+
+## Upgrade safety
+
+Before any upgrade, capture an encrypted off-host backup and verify that it restores
+into an isolated PostgreSQL instance. Record the current revision and service
+configuration, stop application writers during the migration window, and run
+`pnpm db:status` and migration/upgrade tests against a representative restored
+copy first. Review every pending migration and the null-tenant legacy notification
+records; do not guess their tenant or delete them. Only after validation and the
+security blockers are resolved should a reviewed migration be applied. This pass
+adds no migration. Do not run a destructive reset to troubleshoot a failure.
 
 ## 1. Host prerequisites
 
@@ -62,11 +75,12 @@ CREATE DATABASE guardian OWNER guardian;
 SQL
 ```
 
-The application connects as the database owner. Row-level security in
-migration `0005_tenant_rls.sql` therefore does not apply to it; repository
-tenant scoping is the primary control and RLS protects every other connection
-(reporting users, `psql`, future replicas). Keep it that way: do not hand the
-application a superuser role.
+The current documented application connection owns its tables and bypasses RLS.
+The existing RLS policies also trust custom session variables that ordinary SQL
+users can set. They are **not** a secure boundary for arbitrary reporting users,
+SQL access, or hostile tenants. Fix and independently test database role separation
+and trusted tenant context before production; do not assume removing table ownership
+alone makes these policies safe.
 
 PostgreSQL 16, 17 and 18 are supported; 18 is what the test suite starts.
 
@@ -78,17 +92,12 @@ PostgreSQL 16, 17 and 18 are supported; 18 is what the test suite starts.
 sudo useradd --system --create-home --home-dir /opt/guardian --shell /usr/sbin/nologin guardian
 sudo install -d -o guardian -g guardian /opt/guardian /etc/guardian
 sudo install -d -o guardian -g guardian /var/lib/minecraft-guardian/backups
-sudo -u guardian git clone https://github.com/GnikLlort/MINECRAFT-GUARDIAN.git /opt/guardian/app
-```
-
-Because the repository is cloned into `/opt/guardian/app`, either clone into
-`/opt/guardian` itself (the units expect `WorkingDirectory=/opt/guardian`) or
-adjust the paths. The straightforward layout is:
-
-```sh
-sudo rm -rf /opt/guardian/app
+# Only for a new, empty installation directory. Never replace an existing checkout.
 sudo -u guardian git clone https://github.com/GnikLlort/MINECRAFT-GUARDIAN.git /opt/guardian
 ```
+
+For an existing installation, preserve its checkout, configuration and data; back up
+and follow a reviewed upgrade plan instead of removing files.
 
 ## 3. Configuration
 

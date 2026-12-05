@@ -564,6 +564,9 @@ importers:
       '@guardian/notifications':
         specifier: workspace:*
         version: link:../notifications
+      '@guardian/permissions':
+        specifier: workspace:*
+        version: link:../permissions
       '@guardian/shared':
         specifier: workspace:*
         version: link:../shared

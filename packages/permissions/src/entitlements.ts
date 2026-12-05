@@ -5,7 +5,7 @@ import {
   getTenantById,
   listTenantEntitlementOverrides,
   minecraftServers,
-  type Database,
+  type DbExecutor,
   type PlanWithEntitlements,
   type TenantSubscriptionRow,
 } from "@guardian/database";
@@ -80,7 +80,7 @@ export class PlanLimitError extends AppError {
  * plan; otherwise the built-in `free` plan; otherwise the feature is off.
  */
 export class EntitlementService {
-  constructor(private readonly db: Database) {}
+  constructor(private readonly db: DbExecutor) {}
 
   async resolve(tenantId: string): Promise<TenantEntitlements> {
     const tenant = await getTenantById(this.db, tenantId);

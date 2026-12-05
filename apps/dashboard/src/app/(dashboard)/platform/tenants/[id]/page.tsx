@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { getTenantById, listTenantAuditLogs, listTenantMembers } from "@guardian/database";
+import { getTenantById, listTenantAuditLogs, listTenantMembers, listPlans } from "@guardian/database";
+import { PlatformTenantActions } from "@/components/PlatformTenantActions";
 import { Badge, Card, Stat } from "@/components/ui";
 import { requirePageSession } from "@/server/page";
 import { FEATURES, FEATURE_KEYS } from "@guardian/permissions";
@@ -14,9 +15,10 @@ export default async function PlatformTenantPage({ params }: { params: Promise<{
   const db = services.database.db;
   const tenant = await services.entitlements.resolve(id).catch(() => null);
   if (!tenant) notFound();
-  const [members, audit] = await Promise.all([
+  const [members, audit, plans] = await Promise.all([
     listTenantMembers(db, id),
     listTenantAuditLogs(db, id, { page: 1, pageSize: 20 }),
+    listPlans(db, { includeArchived: false }),
   ]);
   const servers = await services.entitlements.countMinecraftServers(id);
   const tenantRow = await getTenantById(db, id);
@@ -30,7 +32,7 @@ export default async function PlatformTenantPage({ params }: { params: Promise<{
             ← Platform
           </Link>
           <h1 className="mt-1 text-xl font-semibold text-slate-100">
-            {tenant.plan?.name ? `${tenant.tenantId.slice(0, 8)}…` : "Server"}
+            {tenantRow?.name ?? tenantRow?.guildId ?? "Server"}
           </h1>
           <p className="text-sm text-slate-400">{id}</p>
         </div>
@@ -68,11 +70,12 @@ export default async function PlatformTenantPage({ params }: { params: Promise<{
             </dd>
           </div>
         </dl>
-        <p className="mt-3 text-xs text-slate-400">
-          Read-only. The platform console observes every server; it cannot change a server's plan, status,
-          entitlements or data, and it cannot act inside its dashboard or Discord.
-        </p>
+
       </Card>
+
+      <PlatformTenantActions tenantId={id} tenantName={tenantRow?.name ?? tenantRow?.guildId ?? id} status={tenant.tenantStatus}
+        plans={plans.map((plan) => ({ id: plan.id, name: plan.name }))}
+        features={FEATURE_KEYS.map((key) => ({ key, label: FEATURES[key].label, limited: FEATURES[key].limit }))} />
 
       <Card title="Entitlements">
         <div className="grid gap-2 sm:grid-cols-2">
@@ -88,7 +91,7 @@ export default async function PlatformTenantPage({ params }: { params: Promise<{
                 <span>
                   <Badge tone={entry?.enabled ? "success" : "neutral"}>{entry?.enabled ? "On" : "Off"}</Badge>
                   {definition.limit && (
-                    <span className="ml-2 text-xs text-slate-400">{entry?.limitValue ?? "∞"}</span>
+                    <span className="ml-2 text-xs text-slate-400">{!entry?.enabled ? "disabled" : entry.limitValue ?? "∞"}</span>
                   )}
                   <span className="ml-2 text-xs text-slate-500">{entry?.source}</span>
                 </span>

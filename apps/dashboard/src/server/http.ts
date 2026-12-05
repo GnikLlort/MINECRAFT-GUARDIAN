@@ -153,17 +153,18 @@ export async function guard(
   }
   if (!session)
     return json({ error: { code: "UNAUTHORIZED", message: "Authentication required" } }, { status: 401 });
-  // A signed-in account with no tenant may still use the server list and the
-  // install flow; everything inside a tenant needs that tenant's permission.
-  if (session.tenant && !session.permissions.includes("dashboard.view")) {
+  // Compare the authenticated server-side identity, never a client-provided
+  // role or a cached isOwner flag. Platform operations are independent of the
+  // selected tenant, including when the owner selected a suspended tenant.
+  if (options.platformOnly && session.session.discordId !== config.ownerDiscordId) {
     return json(
-      { error: { code: "FORBIDDEN", message: "Dashboard access requires a server role" } },
+      { error: { code: "FORBIDDEN", message: "Only the platform owner can perform this action" } },
       { status: 403 },
     );
   }
-  if (options.platformOnly && !session.isOwner) {
+  if (!options.platformOnly && session.tenant && !session.permissions.includes("dashboard.view")) {
     return json(
-      { error: { code: "FORBIDDEN", message: "Only the platform owner can perform this action" } },
+      { error: { code: "FORBIDDEN", message: "Dashboard access requires a server role" } },
       { status: 403 },
     );
   }
@@ -184,8 +185,8 @@ export async function guard(
       { status: 409 },
     );
   }
-  if (session.tenant) {
-    if (session.tenant.status === "suspended") {
+  if (session.tenant && !options.platformOnly) {
+    if (session.tenant.status !== "active") {
       return json(
         { error: { code: "FORBIDDEN", message: "This server is suspended. Contact the platform owner." } },
         { status: 403 },
