@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Permission } from "@guardian/permissions";
+import type { FeatureKey, Permission } from "@guardian/permissions";
 import { ValidationError, type DiscordMessagePayload } from "@guardian/shared";
 import type { BotContext } from "../context.js";
 
@@ -60,6 +60,8 @@ export interface LeafDefinition<S extends z.ZodType> {
   description: string;
   /** Required application permission, or null when every member may run it. */
   permission: Permission | null;
+  /** Feature checked by the shared entitlement service before execution. */
+  feature?: FeatureKey;
   options: CommandOption[];
   /** Public replies are opt-in; everything else is ephemeral. */
   public?: boolean;
@@ -75,6 +77,7 @@ export interface CommandLeaf {
   name: string | null;
   description: string;
   permission: Permission | null;
+  feature?: FeatureKey;
   options: CommandOption[];
   public: boolean;
   parse: (values: OptionValues) => unknown;
@@ -87,6 +90,7 @@ export function leaf<S extends z.ZodType>(definition: LeafDefinition<S>): Comman
     name: definition.name,
     description: definition.description,
     permission: definition.permission,
+    ...(definition.feature ? { feature: definition.feature } : {}),
     options: definition.options,
     public: definition.public ?? false,
     parse: (values) => {

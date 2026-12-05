@@ -13,6 +13,7 @@ export const securityCommand: CommandDefinition = {
       name: "lockdown",
       description: "Activate or release the server lockdown (owner only)",
       permission: "security.lockdown",
+      feature: "security.anti_raid",
       options: [
         text("action", "What to do", {
           choices: [
@@ -79,6 +80,7 @@ export const securityCommand: CommandDefinition = {
       name: "raid",
       description: "Show anti-raid thresholds and recent incidents",
       permission: "raid.view",
+      feature: "security.anti_raid",
       options: [integer("page", "Page number", { required: false, minValue: 1, maxValue: 1000 })],
       schema: z.object({ page: z.number().int().min(1).max(1000).optional() }),
       execute: async (ctx, input, io) => {
@@ -118,6 +120,7 @@ export const securityCommand: CommandDefinition = {
       name: "quarantine",
       description: "List members currently in quarantine",
       permission: "security.quarantine",
+      feature: "security.anti_raid",
       options: [integer("page", "Page number", { required: false, minValue: 1, maxValue: 1000 })],
       schema: z.object({ page: z.number().int().min(1).max(1000).optional() }),
       execute: async (ctx, input, io) => {
@@ -153,6 +156,7 @@ export const securityCommand: CommandDefinition = {
       name: "release",
       description: "Release a member from quarantine",
       permission: "security.quarantine",
+      feature: "security.anti_raid",
       options: [
         user("user", "Member to release"),
         text("reason", "Why the member is being released", { minLength: 3, maxLength: 500 }),
@@ -180,6 +184,7 @@ export const securityCommand: CommandDefinition = {
       name: "review",
       description: "Approve, deny or quarantine a member held for verification review",
       permission: "verification.manage",
+      feature: "security.verification",
       options: [
         user("user", "Member to review"),
         text("decision", "Decision", {

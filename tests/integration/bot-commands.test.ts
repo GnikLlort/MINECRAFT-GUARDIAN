@@ -7,6 +7,8 @@ import {
   punishments,
   quarantineRecords,
   systemHealth,
+  setTenantEntitlementOverride,
+  requireTenantId,
   tickets,
   warnings,
   type Database,
@@ -471,6 +473,13 @@ describe("/mc", () => {
       inline: true,
     });
 
+    const history = await invoke("mc", "history", MOD, { name: "SMP", days: 7 });
+    expect(history.embeds[0]?.title).toBe("SMP check history");
+    expect(history.embeds[0]?.description).toContain("online");
+    const incidents = await invoke("mc", "incidents", MOD, { name: "SMP" });
+    expect(incidents.embeds[0]?.title).toBe("SMP incidents");
+    expect(incidents.embeds[0]?.description).toContain("No incidents");
+
     const removed = await invoke("mc", "remove", ADMIN, { name: "SMP" });
     expect(removed.embeds[0]?.title).toBe("Server removed");
     expect((await invoke("mc", "list", MOD)).embeds[0]?.description).toBe("No servers are configured.");
@@ -668,6 +677,40 @@ describe("/level and general commands", () => {
     const owner = await invoke("help", null, OWNER);
     expect(owner.embeds[0]?.description).toContain("`ban`");
     expect(owner.embeds[0]?.description).toContain("**/security**");
+  });
+
+  it("registers tenant-scoped /admin and the full-name /moderation alias", async () => {
+    const denied = await invoke("admin", "members", MEMBER);
+    expect(denied.text).toContain("Manage tenant administrators");
+    const roster = await invoke("admin", "members", OWNER);
+    expect(roster.embeds[0]?.title).toBe("This server's staff");
+    expect(roster.embeds[0]?.description).toContain(`<@${OWNER}>`);
+
+    const alias = await invoke("moderation", "warn", MOD, { user: OTHER, reason: "Alias command test" });
+    expect(alias.embeds[0]?.title).toBe("Warning #1");
+  });
+
+  it("enforces a tenant feature override before a slash-command handler runs", async () => {
+    const tenantId = await requireTenantId(ctx.db);
+    await setTenantEntitlementOverride(ctx.db, {
+      tenantId,
+      feature: "minecraft.monitoring",
+      enabled: false,
+      limitValue: null,
+      reason: "integration test",
+      grantedBy: OWNER,
+    });
+    const blocked = await invoke("mc", "list", MOD);
+    expect(blocked.text).toContain("Minecraft Java server monitoring is not included");
+  });
+
+  it("shows tenant plan and persisted entitlement state without exposing platform scope", async () => {
+    const result = await invoke("guardian", null, MEMBER);
+    expect(result.embeds[0]?.title).toBe("Minecraft Guardian");
+    expect(result.embeds[0]?.description).toContain("**Plan:**");
+    expect(result.embeds[0]?.description).toContain("**Server status:** active");
+    expect(result.embeds[0]?.description).toContain("Enabled capabilities");
+    expect(result.embeds[0]?.description).not.toContain("tenantId");
   });
 
   it("shows component health to staff with system.view", async () => {

@@ -6,7 +6,7 @@ import {
   getPlanById,
   getTenantById,
   listTenantEntitlementOverrides,
-  runWithPlatformScope,
+  runWithTenant,
   setTenantEntitlementOverride,
   setTenantStatus,
   startSubscription,
@@ -78,119 +78,129 @@ export function handlePlatformTenantAction(request: Request, deps: RouteDeps, id
     }
     const actorId = session.session.discordId;
     const ipAddress = clientIp(request, deps);
-    return runWithPlatformScope(() =>
-      deps.services.database.db.transaction(async (tx) => {
-        // Use the same lock as server-slot creation, so plan/override/status
-        // mutations cannot race a quota check and insert.
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${tenantId}, 0))`);
-        const tenant = await getTenantById(tx, tenantId);
-        if (!tenant || tenant.status === "deleted") throw new NotFoundError("Tenant not found");
-        let before: unknown;
-        let after: unknown;
-        if (input.action === "suspend" || input.action === "reactivate") {
-          const newStatus = input.action === "suspend" ? "suspended" : "active";
-          if (
-            (input.action === "suspend" && tenant.status !== "active") ||
-            (input.action === "reactivate" && tenant.status !== "suspended")
-          ) {
-            throw new AppError("CONFLICT", "This status change is not valid for the current tenant", {
-              expose: true,
-            });
-          }
-          before = { status: tenant.status };
-          const updated = await setTenantStatus(tx, tenantId, {
-            status: newStatus,
-            actorId,
-            reason: input.reason,
-          });
-          after = { status: updated?.status };
-        } else if (input.action === "assign_plan") {
-          const plan = await getPlanById(tx, input.planId);
-          if (!plan || plan.archivedAt)
-            throw new AppError("VALIDATION", "Choose an active plan", { expose: true });
-          const previous = await getActiveSubscription(tx, tenantId);
-          before = previous
-            ? {
-                id: previous.id,
-                planId: previous.planId,
-                status: previous.status,
-                expiresAt: previous.currentPeriodEnd,
-              }
-            : null;
-          const created = await startSubscription(tx, {
-            tenantId,
-            planId: plan.id,
-            source: "manual",
-            createdBy: actorId,
-            status: input.trial ? "trialing" : "active",
-            currentPeriodEnd: input.expiresAt ? new Date(input.expiresAt) : null,
-          });
-          after = {
-            id: created.id,
-            planId: created.planId,
-            status: created.status,
-            expiresAt: created.currentPeriodEnd,
-            source: created.source,
-          };
-        } else {
-          const prior = (await listTenantEntitlementOverrides(tx, tenantId)).find(
-            (entry) => entry.feature === input.feature,
-          );
-          before = prior
-            ? {
-                feature: prior.feature,
-                enabled: prior.enabled,
-                limitValue: prior.limitValue,
-                expiresAt: prior.expiresAt,
-              }
-            : null;
-          if (input.action === "set_override") {
-            await setTenantEntitlementOverride(tx, {
-              tenantId,
-              feature: input.feature,
-              enabled: input.enabled,
-              limitValue: input.limitValue,
-              expiresAt: input.expiresAt ? new Date(input.expiresAt) : null,
-              grantedBy: actorId,
+    return runWithTenant(
+      {
+        tenantId,
+        actor: {
+          id: actorId,
+          sessionId: session.session.id,
+          type: "platform",
+          purpose: "platform",
+        },
+      },
+      () =>
+        deps.services.database.db.transaction(async (tx) => {
+          // Use the same lock as server-slot creation, so plan/override/status
+          // mutations cannot race a quota check and insert.
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${tenantId}, 0))`);
+          const tenant = await getTenantById(tx, tenantId);
+          if (!tenant || tenant.status === "deleted") throw new NotFoundError("Tenant not found");
+          let before: unknown;
+          let after: unknown;
+          if (input.action === "suspend" || input.action === "reactivate") {
+            const newStatus = input.action === "suspend" ? "suspended" : "active";
+            if (
+              (input.action === "suspend" && tenant.status !== "active") ||
+              (input.action === "reactivate" && tenant.status !== "suspended")
+            ) {
+              throw new AppError("CONFLICT", "This status change is not valid for the current tenant", {
+                expose: true,
+              });
+            }
+            before = { status: tenant.status };
+            const updated = await setTenantStatus(tx, tenantId, {
+              status: newStatus,
+              actorId,
               reason: input.reason,
             });
+            after = { status: updated?.status };
+          } else if (input.action === "assign_plan") {
+            const plan = await getPlanById(tx, input.planId);
+            if (!plan || plan.archivedAt)
+              throw new AppError("VALIDATION", "Choose an active plan", { expose: true });
+            const previous = await getActiveSubscription(tx, tenantId);
+            before = previous
+              ? {
+                  id: previous.id,
+                  planId: previous.planId,
+                  status: previous.status,
+                  expiresAt: previous.currentPeriodEnd,
+                }
+              : null;
+            const created = await startSubscription(tx, {
+              tenantId,
+              planId: plan.id,
+              source: "manual",
+              createdBy: actorId,
+              status: input.trial ? "trialing" : "active",
+              currentPeriodEnd: input.expiresAt ? new Date(input.expiresAt) : null,
+            });
             after = {
-              feature: input.feature,
-              enabled: input.enabled,
-              limitValue: input.limitValue,
-              expiresAt: input.expiresAt,
+              id: created.id,
+              planId: created.planId,
+              status: created.status,
+              expiresAt: created.currentPeriodEnd,
+              source: created.source,
             };
           } else {
-            if (!prior) throw new NotFoundError("Override not found");
-            await deleteTenantEntitlementOverride(tx, tenantId, input.feature);
-            after = null;
+            const prior = (await listTenantEntitlementOverrides(tx, tenantId)).find(
+              (entry) => entry.feature === input.feature,
+            );
+            before = prior
+              ? {
+                  feature: prior.feature,
+                  enabled: prior.enabled,
+                  limitValue: prior.limitValue,
+                  expiresAt: prior.expiresAt,
+                }
+              : null;
+            if (input.action === "set_override") {
+              await setTenantEntitlementOverride(tx, {
+                tenantId,
+                feature: input.feature,
+                enabled: input.enabled,
+                limitValue: input.limitValue,
+                expiresAt: input.expiresAt ? new Date(input.expiresAt) : null,
+                grantedBy: actorId,
+                reason: input.reason,
+              });
+              after = {
+                feature: input.feature,
+                enabled: input.enabled,
+                limitValue: input.limitValue,
+                expiresAt: input.expiresAt,
+              };
+            } else {
+              if (!prior) throw new NotFoundError("Override not found");
+              await deleteTenantEntitlementOverride(tx, tenantId, input.feature);
+              after = null;
+            }
           }
-        }
-        const action = `platform.tenant.${input.action}`;
-        const metadata = { previous: before, next: after, reason: input.reason };
-        await writeAuditLog(tx, {
-          actorId,
-          actorType: "discord_user",
-          action,
-          targetType: "tenant",
-          targetId: tenantId,
-          result: "success",
-          metadata,
-          ipAddress,
-        });
-        await writeTenantAuditLog(tx, {
-          tenantId,
-          actorId,
-          actorType: "discord_user",
-          action,
-          targetType: "tenant",
-          targetId: tenantId,
-          result: "success",
-          metadata,
-          ipAddress,
-        });
-        return json({ success: true, tenantId, action: input.action });
-      }),
+          const action = `platform.tenant.${input.action}`;
+          const metadata = { previous: before, next: after, reason: input.reason };
+          await writeAuditLog(tx, {
+            actorId,
+            actorType: "discord_user",
+            action,
+            targetType: "tenant",
+            targetId: tenantId,
+            result: "success",
+            metadata,
+            ipAddress,
+          });
+          await writeTenantAuditLog(tx, {
+            tenantId,
+            actorId,
+            actorType: "discord_user",
+            action,
+            targetType: "tenant",
+            targetId: tenantId,
+            result: "success",
+            metadata,
+            ipAddress,
+          });
+          return json({ success: true, tenantId, action: input.action });
+        }),
     );
   });
 }

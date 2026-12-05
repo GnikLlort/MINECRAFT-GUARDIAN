@@ -290,6 +290,23 @@ export async function listTenantMembershipsForUser(
   return rows.map((row) => ({ ...row.member, tenant: row.tenant }));
 }
 
+/** Inserts only the Discord-verified guild owner membership needed during login. */
+export async function insertDiscordGuildOwnerMembership(
+  db: DbExecutor,
+  tenantId: string,
+  discordId: string,
+): Promise<void> {
+  const now = new Date();
+  await db.execute(sql`
+    INSERT INTO public.tenant_members
+      (tenant_id, discord_id, role, source, granted_by, reason, verified_at, last_verified_at)
+    VALUES
+      (${tenantId}, ${discordId}, 'TENANT_OWNER', 'discord_permission', 'discord',
+       'Discord guild ownership', ${now}, ${now})
+    ON CONFLICT DO NOTHING
+  `);
+}
+
 export async function upsertTenantMember(
   db: DbExecutor,
   input: {
@@ -338,7 +355,12 @@ export async function revokeTenantMember(
 ): Promise<boolean> {
   const rows = await db
     .update(tenantMembers)
-    .set({ revokedAt: new Date(), revokedBy: input.revokedBy, reason: input.reason ?? null, updatedAt: new Date() })
+    .set({
+      revokedAt: new Date(),
+      revokedBy: input.revokedBy,
+      reason: input.reason ?? null,
+      updatedAt: new Date(),
+    })
     .where(
       and(
         eq(tenantMembers.tenantId, input.tenantId),
@@ -399,7 +421,10 @@ export async function getTenantSettingRaw(
   return row?.value;
 }
 
-export async function listTenantSettings(db: DbExecutor, tenantId: string): Promise<{ key: string; value: unknown }[]> {
+export async function listTenantSettings(
+  db: DbExecutor,
+  tenantId: string,
+): Promise<{ key: string; value: unknown }[]> {
   const rows = await db
     .select({ key: tenantSettings.key, value: tenantSettings.value })
     .from(tenantSettings)
@@ -449,7 +474,12 @@ export async function listPlans(
   const entitlements = await db
     .select()
     .from(planEntitlements)
-    .where(inArray(planEntitlements.planId, planRows.map((plan) => plan.id)));
+    .where(
+      inArray(
+        planEntitlements.planId,
+        planRows.map((plan) => plan.id),
+      ),
+    );
   return planRows.map((plan) => ({
     ...plan,
     entitlements: entitlements.filter((entitlement) => entitlement.planId === plan.id),
@@ -459,27 +489,18 @@ export async function listPlans(
 export async function getPlanById(db: DbExecutor, id: string): Promise<PlanWithEntitlements | null> {
   const plan = await db.query.plans.findFirst({ where: eq(plans.id, id) });
   if (!plan) return null;
-  const entitlements = await db
-    .select()
-    .from(planEntitlements)
-    .where(eq(planEntitlements.planId, plan.id));
+  const entitlements = await db.select().from(planEntitlements).where(eq(planEntitlements.planId, plan.id));
   return { ...plan, entitlements };
 }
 
 export async function getPlanByCode(db: DbExecutor, code: string): Promise<PlanWithEntitlements | null> {
   const plan = await db.query.plans.findFirst({ where: eq(plans.code, code) });
   if (!plan) return null;
-  const entitlements = await db
-    .select()
-    .from(planEntitlements)
-    .where(eq(planEntitlements.planId, plan.id));
+  const entitlements = await db.select().from(planEntitlements).where(eq(planEntitlements.planId, plan.id));
   return { ...plan, entitlements };
 }
 
-export async function createPlan(
-  db: DbExecutor,
-  input: typeof plans.$inferInsert,
-): Promise<PlanRow> {
+export async function createPlan(db: DbExecutor, input: typeof plans.$inferInsert): Promise<PlanRow> {
   const [row] = await db.insert(plans).values(input).returning();
   if (!row) throw new Error("createPlan returned no row");
   return row;
@@ -500,7 +521,13 @@ export async function updatePlan(
 
 export async function setPlanEntitlement(
   db: DbExecutor,
-  input: { planId: string; feature: string; enabled: boolean; limitValue: number | null; notes?: string | null },
+  input: {
+    planId: string;
+    feature: string;
+    enabled: boolean;
+    limitValue: number | null;
+    notes?: string | null;
+  },
 ): Promise<void> {
   await db
     .insert(planEntitlements)
@@ -740,7 +767,11 @@ export async function listAllAuditLogs(
   return { items, total: total[0]?.value ?? 0 };
 }
 
-export async function countTenantAuditLogsSince(db: DbExecutor, tenantId: string, since: Date): Promise<number> {
+export async function countTenantAuditLogsSince(
+  db: DbExecutor,
+  tenantId: string,
+  since: Date,
+): Promise<number> {
   const rows = await db
     .select({ value: count() })
     .from(tenantAuditLogs)

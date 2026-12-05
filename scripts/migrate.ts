@@ -2,7 +2,14 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveMigrationsFolder, runMigrations } from "@guardian/database";
-import { createWriter, describeError, isMain, withConsoleDatabase, type CommandOptions, type CommandResult } from "./lib/cli.js";
+import {
+  createWriter,
+  describeError,
+  isMain,
+  withConsoleDatabase,
+  type CommandOptions,
+  type CommandResult,
+} from "./lib/cli.js";
 
 interface Journal {
   entries: { idx: number; tag: string; when: number }[];
@@ -18,7 +25,9 @@ export function readMigrationFiles(folder = resolveMigrationsFolder()): Migratio
   const journal = JSON.parse(readFileSync(join(folder, "meta", "_journal.json"), "utf8")) as Journal;
   return journal.entries.map((entry) => ({
     tag: entry.tag,
-    hash: createHash("sha256").update(readFileSync(join(folder, `${entry.tag}.sql`), "utf8")).digest("hex"),
+    hash: createHash("sha256")
+      .update(readFileSync(join(folder, `${entry.tag}.sql`), "utf8"))
+      .digest("hex"),
   }));
 }
 
@@ -29,21 +38,25 @@ export async function runMigrateStatus(
   const out = createWriter(options.write);
   const folder = options.folder ?? resolveMigrationsFolder();
   const files = readMigrationFiles(folder);
-  return withConsoleDatabase("guardian-migrate-cli", options, async (handle) => {
-    const applied = await handle.pool
-      .query<{ hash: string }>("SELECT hash FROM drizzle.__drizzle_migrations")
-      .then((result) => new Set(result.rows.map((row) => row.hash)))
-      .catch(() => new Set<string>());
-    const pending: string[] = [];
-    out.line("Migrations");
-    for (const file of files) {
-      const isApplied = applied.has(file.hash);
-      if (!isApplied) pending.push(file.tag);
-      out.line(`  ${isApplied ? "applied" : "PENDING"}  ${file.tag}`);
-    }
-    out.line(pending.length === 0 ? "Database is up to date." : `${pending.length} migration(s) pending.`);
-    return { exitCode: 0, lines: out.lines, pending };
-  });
+  return withConsoleDatabase(
+    "guardian-migrate-cli",
+    { ...options, databaseRole: "migration" },
+    async (handle) => {
+      const applied = await handle.pool
+        .query<{ hash: string }>("SELECT hash FROM drizzle.__drizzle_migrations")
+        .then((result) => new Set(result.rows.map((row) => row.hash)))
+        .catch(() => new Set<string>());
+      const pending: string[] = [];
+      out.line("Migrations");
+      for (const file of files) {
+        const isApplied = applied.has(file.hash);
+        if (!isApplied) pending.push(file.tag);
+        out.line(`  ${isApplied ? "applied" : "PENDING"}  ${file.tag}`);
+      }
+      out.line(pending.length === 0 ? "Database is up to date." : `${pending.length} migration(s) pending.`);
+      return { exitCode: 0, lines: out.lines, pending };
+    },
+  );
 }
 
 /** Applies every pending migration, or reports status with `--status`. */
@@ -55,10 +68,14 @@ export async function runMigrateCommand(
   if (argv.includes("--status")) return runMigrateStatus(options);
 
   try {
-    await withConsoleDatabase("guardian-migrate-cli", options, async (handle, _config, logger) => {
-      await runMigrations(handle.db, options.folder ?? resolveMigrationsFolder());
-      logger.info("migrations applied");
-    });
+    await withConsoleDatabase(
+      "guardian-migrate-cli",
+      { ...options, databaseRole: "migration" },
+      async (handle, _config, logger) => {
+        await runMigrations(handle.db, options.folder ?? resolveMigrationsFolder());
+        logger.info("migrations applied");
+      },
+    );
     out.line("Migrations applied.");
     return { exitCode: 0, lines: out.lines };
   } catch (error) {

@@ -43,6 +43,27 @@
       "when": 1796391721364,
       "tag": "0005_tenant_rls",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796472000000,
+      "tag": "0006_install_oauth_identity",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796472001000,
+      "tag": "0007_minecraft_tenant_composite_fks",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796472002000,
+      "tag": "0008_authenticated_tenant_context",
+      "breakpoints": true
     }
   ]
 }

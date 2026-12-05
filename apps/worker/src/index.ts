@@ -15,9 +15,16 @@ async function main(): Promise<void> {
   const logger = createLogger({ service: "worker", level: config.logLevel });
 
   const database = createDatabase({
-    connectionString: config.databaseUrl,
+    connectionString: config.workerDatabaseUrl,
     max: 8,
     applicationName: "guardian-worker",
+    ...(config.tenantContextSigningKey
+      ? {
+          tenantContextSecret: config.tenantContextSigningKey,
+          tenantContextRole: "guardian_worker" as const,
+          tenantContextKeyId: config.tenantContextKeyId,
+        }
+      : {}),
   });
   const discord = new DiscordRestGateway({
     token: config.discordToken,
@@ -88,7 +95,7 @@ async function main(): Promise<void> {
       directory: config.backupDir,
       retentionDays: config.backupRetentionDays,
     },
-    connectionString: config.databaseUrl,
+    connectionString: config.workerDatabaseUrl,
     pgBossSchema: config.pgBossSchema,
     dispatchSeconds: config.monitorDispatchSeconds,
     enqueue: (queue, payload, options) =>

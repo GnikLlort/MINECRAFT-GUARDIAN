@@ -10,6 +10,8 @@ export interface CommandOptions<C extends BaseConfig = BaseConfig> {
   logger?: Logger;
   /** Loads the application-specific configuration. Defaults to the base schema. */
   loadConfig?: (env: EnvSource) => C;
+  /** Use the separately provisioned migrator credential and owner role. */
+  databaseRole?: "migration";
 }
 
 export interface CommandResult {
@@ -45,7 +47,31 @@ export async function withConsoleDatabase<T, C extends BaseConfig = BaseConfig>(
   const env = options.env ?? process.env;
   const config = options.loadConfig ? options.loadConfig(env) : (loadBaseConfig(env) as C);
   const logger = options.logger ?? createLogger({ service: applicationName, level: config.logLevel });
-  const handle = createDatabase({ connectionString: config.databaseUrl, max: 2, applicationName });
+  const migration = options.databaseRole === "migration";
+  const connectionString = migration ? config.migrationDatabaseUrl : config.databaseUrl;
+  if (config.isProduction) {
+    if (migration && !env.MIGRATION_DATABASE_URL) {
+      throw new Error("Production migration command requires MIGRATION_DATABASE_URL");
+    }
+    let username: string;
+    try {
+      username = decodeURIComponent(new URL(connectionString).username);
+    } catch {
+      throw new Error("The selected production database URL is invalid");
+    }
+    const expectedUsername = migration ? "guardian_migrator" : "guardian_app";
+    if (username !== expectedUsername) {
+      throw new Error(
+        `${migration ? "MIGRATION_DATABASE_URL" : "APP_DATABASE_URL"} must connect as ${expectedUsername}`,
+      );
+    }
+  }
+  const handle = createDatabase({
+    connectionString,
+    max: migration ? 1 : 2,
+    applicationName,
+    ...(options.databaseRole === "migration" ? { sessionRole: "guardian_schema_owner" as const } : {}),
+  });
   try {
     return await run(handle, config, logger);
   } finally {
@@ -58,7 +84,10 @@ export function isMain(moduleUrl: string, argv: string[] = process.argv): boolea
   const entry = argv[1];
   if (!entry) return false;
   try {
-    return new URL(moduleUrl).pathname === new URL(`file://${entry.startsWith("/") ? entry : `/${entry}`}`).pathname;
+    return (
+      new URL(moduleUrl).pathname ===
+      new URL(`file://${entry.startsWith("/") ? entry : `/${entry}`}`).pathname
+    );
   } catch {
     return false;
   }

@@ -1,179 +1,151 @@
 # Minecraft Guardian
 
-Discord community management, anti-bot security and Minecraft server
-monitoring for **many Discord servers from one deployment**, with a web
-dashboard, a per-server server switcher, a public "Add to Discord" install
-flow, plan entitlements and a platform-owner console.
+Minecraft Guardian is a multi-tenant Discord community-management bot and web dashboard. It combines moderation, anti-abuse controls, community features, and externally hosted **Minecraft Java Edition** server monitoring. One deployment can serve multiple Discord guilds, each isolated as its own tenant.
 
-Every Discord server that installs the bot becomes a tenant. All
-tenant-owned rows carry a tenant id, every request runs inside a tenant scope
-derived from the signed-in session, and the database additionally enforces
-row-level security for any connection other than the application. See
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#3-tenancy) and the delivery report
-in [docs/MULTI_TENANT_REPORT.md](docs/MULTI_TENANT_REPORT.md).
+> **Production status: not approved.** Tenant-isolation and database security work is implemented and covered by tests, but the production catalog/data review, role and queue ACL review, and restored-database upgrade/rollback rehearsal are still required. The owner/bootstrap flow is also a deployment blocker. Read [the security repair status](docs/SECURITY_REPAIR_STATUS.md) and [the database security deployment guide](docs/DATABASE_SECURITY_DEPLOYMENT.md) before attempting a production rollout. Passing tests is not production approval.
 
-| Part             | What it does                                                                                                                         |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `apps/bot`       | Slash commands for moderation, security, Minecraft, community and administration; gateway events for joins, messages, kicks and bans |
-| `apps/dashboard` | Next.js admin dashboard for staff and the public member verification flow                                                            |
-| `apps/worker`    | Scheduled jobs on pg-boss: Minecraft checks, expiry of bans, timeouts and quarantines, notification retries, encrypted backups       |
-| `packages/*`     | The domain logic the bot, the dashboard and the worker share                                                                         |
+## What is included
 
-The design is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md);
-version and protocol notes are in
-[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+| Component        | Responsibilities                                                                                                                                               |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/bot`       | Discord slash commands, moderation/security workflows, guild events, automod, and tenant-scoped runtime routing                                                |
+| `apps/dashboard` | Next.js staff dashboard, Discord OAuth, tenant-aware administration, Minecraft configuration, community/security/analytics views, and member verification flow |
+| `apps/worker`    | Scheduled Minecraft checks, expirations, notification retries, retention, and encrypted backups using pg-boss                                                  |
+| `packages/*`     | Shared persistence, tenant permissions and entitlements, security, moderation, Minecraft monitoring, community, notifications, analytics, and backup services  |
+
+The dashboard, bot, and worker use shared persisted backend services. Dashboard onboarding reports saved configuration progress; **a configured item is not proof that a Discord channel, bot permission, or external service is currently healthy**.
+
+### Discord commands
+
+The command registry includes:
+
+- `/guardian` — show this tenant's plan, status, and enabled capabilities.
+- `/help` and `/status` — discover commands available to you and view component health.
+- `/mc list|status|check|history|incidents|add|remove` — view servers, run checks, review persisted check/incident history, and manage monitored servers. Add operations currently expose **Java Edition** only.
+- `/moderation` and the preserved `/mod` command — warnings, timeouts, kicks/bans, case and warning lookup/management, appeals, purge, and slowmode.
+- `/security` — owner-only lockdown, anti-raid status, quarantine, and verification review.
+- `/ticket` — open, claim, close, and list support tickets.
+- `/giveaway` — start, enter, list, end, and cancel giveaways.
+- `/economy` — balances, daily/weekly rewards, transfers, shop, purchases, and permissioned adjustments.
+- `/level` — rank and leaderboard.
+- `/admin members|audit` — tenant-local staff roster and audit history. These are **not** platform-owner controls; platform administration remains separately restricted.
+
+Authorization is checked on the server, and feature-dependent commands also check the tenant's central subscription entitlement. `/help` filters out commands the caller cannot use or the tenant's plan does not enable. Discord guild administrators do not receive platform-owner privileges or cross-tenant access.
+
+Command registration is a separate operational step: run `pnpm commands:register` from the repository with the intended Discord application configuration. Use `--global` only when global registration is intended. Registration was **not** performed as part of the code/test work documented here.
+
+### Minecraft monitoring
+
+Monitoring is performed externally by the worker and bot using the Minecraft Java Server List Ping protocol. **No server-side Minecraft plugin is required.** Checks, incidents, maintenance windows, uptime history, and notification routing use persisted tenant-scoped data. Network destinations are validated and guarded against unsafe/private targets. A real live server check still depends on outbound reachability and the target server's configuration.
+
+### Dashboard and backend areas
+
+Existing dashboard/backend areas include Minecraft server configuration and history, moderation and cases, security and verification, notifications and delivery history, community features, analytics, audit/admin operations, tenant onboarding, and a platform-owner console. Tenant permissions, subscription plans, and feature entitlements are enforced by backend services rather than by UI visibility alone. See [the tenant-isolation model](docs/TENANT_ISOLATION_MODEL.md) and [the database role model](docs/DATABASE_ROLE_MODEL.md).
 
 ## Requirements
 
-- Ubuntu 24.04 LTS (22.04 works), systemd, no container runtime required
-- Node.js 24 LTS and pnpm 12.26
-- PostgreSQL 16, 17 or 18
-- A domain name that resolves to the host, with ports 80 and 443 reachable
-- A Discord application and, optionally, a Cloudflare Turnstile widget
-  ([docs/DISCORD_SETUP.md](docs/DISCORD_SETUP.md))
+The supported deployment target is **native Ubuntu with systemd**; Docker is not required or part of the deployment procedure.
 
-## Deploy
+- Ubuntu 24.04 LTS (22.04 is also documented)
+- Node.js 24 LTS and the repository-pinned pnpm version (`pnpm@12.26.0`)
+- PostgreSQL 16, 17, or 18 (the test suite uses PostgreSQL 18)
+- A public HTTPS hostname and reverse proxy for the dashboard
+- A Discord application and bot; Cloudflare Turnstile is optional
 
-The supported deployment is native: Node.js, PostgreSQL, systemd units and a
-reverse proxy. The step-by-step guide, including the one-command migration of
-a pre-multi-tenant installation, is
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). The short version:
+See [Discord application setup](docs/DISCORD_SETUP.md) and the [native Ubuntu deployment guide](docs/DEPLOYMENT.md) for the full setup, service-account, systemd, environment, proxy, and upgrade procedures.
 
-```sh
-sudo -u guardian git clone https://github.com/GnikLlort/MINECRAFT-GUARDIAN.git /opt/guardian
-sudo -u guardian cp /opt/guardian/.env.example /opt/guardian/.env
-sudo -u guardian bash -lc 'cd /opt/guardian && pnpm install --frozen-lockfile && pnpm --filter @guardian/dashboard build'
-sudo systemctl start guardian-migrate guardian-owner
-sudo systemctl enable --now guardian-bot guardian-worker guardian-dashboard
-```
+## Database security and deployment warning
 
-The Docker files under `infrastructure/docker/` still build the same three
-processes, but Docker is not required and is not what the deployment guide
-describes.
+The repository includes migrations `0000` through `0008`, including multi-tenant data migration, tenant-safe Minecraft references, and authenticated tenant database context. **Do not run migrations against production as a shortcut.** Review the pending migrations, provision separate runtime database roles using the protected procedure, validate database state and ACLs, and rehearse migration/restore/rollback against a representative restored copy first.
 
-Fill in `.env`; [docs/DISCORD_SETUP.md](docs/DISCORD_SETUP.md) explains where the
-Discord and Turnstile values come from. Three values are generated:
+Production must use separate restricted database credentials for the dashboard, bot, worker, and migrator, plus the separately controlled auth database role and signed tenant-context key. Do not put privileged provisioning credentials in application environment files. The legacy `guardian-owner.service` and `pnpm bootstrap` path are not approved for use with restricted runtime credentials; owner bootstrap and first-tenant creation remain blockers. The migration unit is one-shot and should only be run after the rehearsal and security gates are approved.
 
-```sh
-openssl rand -hex 24     # POSTGRES_PASSWORD (also used inside DATABASE_URL)
-openssl rand -base64 48  # SESSION_SECRET
-openssl rand -base64 32  # BACKUP_ENCRYPTION_KEY
-```
+Detailed procedures and threat-model material:
 
-With Docker instead:
-
-```sh
-COMPOSE="docker compose --env-file .env -f infrastructure/docker/compose.yaml"
-$COMPOSE up -d --build
-```
-
-On the first start PostgreSQL initialises its volume, `migrate` applies the
-schema and exits, and the bot, the worker and the dashboard start. The
-dashboard is served at `https://<APP_HOSTNAME>`; sign in with the Discord
-account named by `OWNER_DISCORD_ID`, then add servers with **Add to Discord**
-on `/servers`.
+- [Security repair status and open gates](docs/SECURITY_REPAIR_STATUS.md)
+- [Database security deployment and rehearsal](docs/DATABASE_SECURITY_DEPLOYMENT.md)
+- [Database security audit](docs/DATABASE_SECURITY_AUDIT.md)
+- [Database role model](docs/DATABASE_ROLE_MODEL.md)
+- [Tenant isolation model](docs/TENANT_ISOLATION_MODEL.md)
+- [Hostile-tenant test approach](docs/HOSTILE_TENANT_TESTING.md)
+- [Multi-tenant migration report](docs/MULTI_TENANT_REPORT.md)
 
 ## Configuration
 
-`.env.example` lists every variable with a comment. The ones that shape the
-deployment:
+`.env.example` documents the application settings and is suitable as a **local development reference**, not as one shared production secrets file. The production guide describes protected per-service environment files and role-specific database URLs. Keep runtime, migration, and provisioning credentials separate and root-protected.
 
-| Variable                  | Notes                                                                                                             |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `APP_URL`, `APP_HOSTNAME` | Public origin; the two must agree. Caddy requests a certificate for `APP_HOSTNAME`.                               |
-| `DATABASE_URL`            | Must use the same role, database and password as the `POSTGRES_*` variables.                                      |
-| `OWNER_DISCORD_ID`        | Immutable platform owner: the only account that can open the read-only platform console. It is not a tenant role. |
-| `DISCORD_GUILD_ID`        | Optional. Only fills in the guild of a legacy single-server installation.                                         |
-| `BACKUP_ENCRYPTION_KEY`   | Without it a backup cannot be restored. Keep a copy outside the host.                                             |
-| `TRUST_PROXY_HOPS`        | Number of proxies in front of the dashboard; 1 for this deployment.                                               |
+Important settings include:
 
-## Operations
+| Setting                                                       | Purpose                                                                                 |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `APP_URL`, `APP_HOSTNAME`                                     | Public HTTPS dashboard origin and hostname; must agree                                  |
+| `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_TOKEN` | Discord OAuth application and bot credentials                                           |
+| `OWNER_DISCORD_ID`                                            | Immutable platform owner identity; does not grant tenant membership or access by itself |
+| `SESSION_SECRET`                                              | Signs dashboard sessions; rotating it invalidates current sessions                      |
+| `TENANT_CONTEXT_SIGNING_KEY`, `TENANT_CONTEXT_KEY_ID`         | Signed tenant context for the restricted database runtime roles                         |
+| `BACKUP_ENCRYPTION_KEY`, `BACKUP_DIR`                         | Encryption key and destination for database backups; keep an off-host key copy          |
+| `TRUST_PROXY_HOPS`                                            | Number of trusted reverse proxies in front of the dashboard                             |
+| `DISCORD_GUILD_ID`                                            | Optional compatibility setting for legacy single-guild installations only               |
 
-The systemd commands are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#9-operations).
-With Docker:
+Generate secrets using the procedures in [the deployment guide](docs/DEPLOYMENT.md); do not reuse example values or commit secrets.
 
-| Task                    | Command                                                                                  |
-| ----------------------- | ---------------------------------------------------------------------------------------- |
-| Status                  | `$COMPOSE ps`                                                                            |
-| Logs                    | `$COMPOSE logs -f bot worker dashboard`                                                  |
-| Apply migrations        | `$COMPOSE run --rm migrate`                                                              |
-| Migration status        | `$COMPOSE run --rm --workdir /app migrate node --import tsx scripts/migrate.ts --status` |
-| Owner status            | `$COMPOSE run --rm --workdir /app migrate node --import tsx scripts/owner.ts status`     |
-| Register slash commands | `$COMPOSE run --rm bot node --import tsx src/register-commands.ts`                       |
-| Update                  | `git pull && $COMPOSE run --rm migrate && $COMPOSE up -d --build`                        |
-| Stop                    | `$COMPOSE down` (volumes are kept; `down -v` deletes the database and the backups)       |
+## Native Ubuntu operations
 
-The worker writes an encrypted backup every night, and the dashboard can
-create, verify and prune backups on demand; see
-[infrastructure/backups/README.md](infrastructure/backups/README.md).
+The operational guide covers installation, protected environment files, PostgreSQL role provisioning, the one-shot migration unit, systemd services, reverse proxy/TLS, backups, slash-command registration, and updates. Common commands after a deployment has passed its approval gates include:
 
-### Notifications and channels
+```sh
+systemctl status guardian-dashboard guardian-bot guardian-worker
+journalctl -u guardian-bot -f
+pnpm commands:register
+pnpm backup:create
+pnpm backup:list
+```
 
-- **Notifications** (`/notifications`) — choose the channel for each kind of
-  notification, switch one off, send a test, or reset it to the default.
-  Staff-only notifications can only be sent to channels ordinary members
-  cannot read.
-- **Notification history** (`/notifications/history`) — every delivery with
-  its attempts and errors, and a manual retry.
-- **Channels** (`/channels`) — every text channel, who can read it, whether
-  the bot can post in it, and which notifications go there.
-- **Server Setup** (`/setup`, owner only) — creates the channels the
-  notifications need and links them, after a plan you review and confirm.
-  Nothing is created before confirmation and nothing is deleted.
+`pnpm commands:register` and the backup CLI must be run from the repository with the appropriate environment and permissions. Do not start `guardian-owner.service`; do not run production migrations or upgrades until the security rehearsal and owner/bootstrap blockers are resolved. For detailed, approved sequencing, follow [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), not a generic quick-start script.
 
-The bot needs the _View Channels_, _Send Messages_, _Embed Links_, _Read
-Message History_, _Manage Channels_ and _Manage Roles_ permissions. An
-installation that predates these pages only needs the migrations
-(`pnpm db:migrate`) and a restart of the worker, the dashboard and the bot;
-existing settings keep working until a category is configured.
+Backups are encrypted and scheduled by the worker. Follow [the backup operations guide](infrastructure/backups/README.md) to verify, copy off-host, and restore them. Stop application writers before a restore.
 
-## Local development
+## Local development and checks
+
+Install workspace dependencies, configure a local PostgreSQL database, and create a local `.env` based on `.env.example`:
 
 ```sh
 pnpm install
-cp .env.example .env   # point DATABASE_URL at a local PostgreSQL 18 (or 17)
-pnpm dev:bot           # also: dev:worker, dev:dashboard (http://localhost:3000)
+cp .env.example .env
+pnpm dev:bot
 ```
 
-With `NODE_ENV=development` and `AUTH_DEV_BYPASS=true` the dashboard's login
-page accepts a Discord ID instead of going through Discord.
+Other application entry points are `pnpm dev:worker` and `pnpm dev:dashboard`. Local authentication bypass options, when used, must remain development-only; never enable them for a public deployment.
 
-Quality gate:
+Repository checks:
 
 ```sh
-pnpm typecheck     # workspace and dashboard
-pnpm test:all      # unit and integration tests; starts its own PostgreSQL 18
-pnpm build         # production dashboard build
+pnpm typecheck
+pnpm test:all
+pnpm build
+pnpm format:check
 ```
+
+The integration suite provisions its own PostgreSQL test environment. The full formatting command covers the entire repository; changed files may also be checked selectively with Prettier.
+
+### Latest verification recorded for this update
+
+- Workspace and dashboard TypeScript checks passed.
+- `pnpm test:all`: **616 tests passed across 40 files**.
+- Prettier checks on the changed feature files and `git diff --check` passed.
+- A fresh production dashboard build, live Discord command registration, live Minecraft probes, and an Ubuntu deployment were **not** performed for this update. No production database migration or service start was performed.
+
+These results describe local automated verification only and do not close the production security gates above.
 
 ## Repository layout
 
-```
+```text
 apps/            bot, worker, dashboard
 packages/        shared, config, database, permissions, discord, security,
                  moderation, minecraft, community, notifications, analytics, backup
-scripts/         console commands: migrate, bootstrap, owner, backup, register-commands
-infrastructure/  Dockerfile, Compose file, Caddyfile, backup notes
-docs/            architecture, compatibility, Discord setup
-tests/           unit, integration, protocol and domain tests
+scripts/         migrations, security role checks/provisioning, backups, command registration
+infrastructure/  systemd units, reverse-proxy examples, backup guidance
+                 (Docker assets may remain in the repository but are not needed for deployment)
+docs/            deployment, security, tenant isolation, compatibility, Discord setup, billing
+tests/           unit and integration tests, including tenant/security boundaries
 ```
-
-## Verification status
-
-- Type-checks, 190 unit tests, 333 integration tests and the production
-  dashboard build pass on Node 22.22.3 against PostgreSQL 18.7
-  (`pnpm typecheck`, `pnpm test:all`, `pnpm --filter @guardian/dashboard
-build`). The runtime target is Node 24 and the code uses no API newer than
-  Node 22.
-- `prettier --check .` is **not** clean on this tree (151 files, most of them
-  untouched by this change); the repository has no ESLint configuration, so
-  there is no separate lint gate to run.
-- No container image was built: the development sandbox has no Docker. The
-  Dockerfile stages were reproduced on the host instead (dependency installs,
-  every entry point, the dashboard build and its standalone server).
-- The systemd units in `infrastructure/systemd/` are packaged and documented
-  but were not started on a VPS from this environment; see the "implemented,
-  not live-tested" section of the report.
-- No live Discord, Turnstile or Minecraft server was reachable from the
-  sandbox. Those paths are covered by tests with fakes and protocol-level
-  mock servers.

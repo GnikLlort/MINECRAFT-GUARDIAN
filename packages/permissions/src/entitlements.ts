@@ -33,7 +33,7 @@ export const FEATURES = {
   "community.advanced": { label: "Giveaways, polls, events, suggestions and starboard", limit: false },
   "tickets.support": { label: "Support ticket system", limit: false },
   "analytics.advanced": { label: "Advanced analytics and platform reporting", limit: false },
-  "automation": { label: "Scheduled announcements and automation", limit: false },
+  automation: { label: "Scheduled announcements and automation", limit: false },
   "support.priority": { label: "Priority support", limit: false },
   "branding.custom": { label: "Custom branding and embeds", limit: false },
 } as const;
@@ -66,7 +66,12 @@ export interface TenantEntitlements {
 export class PlanLimitError extends AppError {
   constructor(
     message: string,
-    planDetails: { feature: FeatureKey; limit?: number | null; current?: number | null; plan?: string | null },
+    planDetails: {
+      feature: FeatureKey;
+      limit?: number | null;
+      current?: number | null;
+      plan?: string | null;
+    },
   ) {
     super("FORBIDDEN", message, { statusCode: 402, expose: true, details: planDetails });
     this.name = "PlanLimitError";
@@ -163,10 +168,13 @@ export class EntitlementService {
       throw new AppError("FORBIDDEN", "This server is suspended", { expose: true });
     }
     if (!resolved.entitlements[feature].enabled) {
-      throw new PlanLimitError("This feature is not included in the server's plan", {
-        feature,
-        plan: resolved.plan?.code ?? null,
-      });
+      throw new PlanLimitError(
+        `${FEATURES[feature].label} is not included in the assigned ${resolved.plan?.name ?? "current"} plan. Ask the platform owner about an upgrade or entitlement change.`,
+        {
+          feature,
+          plan: resolved.plan?.code ?? null,
+        },
+      );
     }
   }
 
@@ -198,7 +206,8 @@ export class EntitlementService {
     }
     if (!slots.enabled) {
       throw new PlanLimitError("Minecraft server slots are not included in the server's plan", {
-        feature: "minecraft.servers", plan: resolved.plan?.code ?? null,
+        feature: "minecraft.servers",
+        plan: resolved.plan?.code ?? null,
       });
     }
     if (slots.limitValue === null) return;

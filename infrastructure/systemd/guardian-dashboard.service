@@ -9,7 +9,8 @@ Type=simple
 User=guardian
 Group=guardian
 WorkingDirectory=/opt/guardian
-EnvironmentFile=/etc/guardian/guardian.env
+EnvironmentFile=/etc/guardian/guardian-common.env
+EnvironmentFile=/etc/guardian/guardian-dashboard.env
 Environment=NODE_ENV=production
 Environment=NEXT_TELEMETRY_DISABLED=1
 ExecStart=/usr/local/bin/pnpm --filter @guardian/dashboard start

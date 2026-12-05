@@ -30,7 +30,16 @@ export async function requirePageSession(
   );
   if ((options.requireTenant ?? true) && !session.tenant) redirect("/servers");
   if (session.tenant) {
-    enterTenantScope({ tenantId: session.tenant.id, guildId: session.tenant.guildId });
+    enterTenantScope({
+      tenantId: session.tenant.id,
+      guildId: session.tenant.guildId,
+      actor: {
+        id: session.user.discordId,
+        sessionId: session.session.id,
+        type: "discord",
+        purpose: "user",
+      },
+    });
   }
   return { services, session };
 }

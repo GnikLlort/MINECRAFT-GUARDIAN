@@ -1,9 +1,16 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { and, count, eq, isNull } from "drizzle-orm";
-import { listTenants, minecraftServers } from "@guardian/database";
+import { and, count, eq, isNotNull, isNull } from "drizzle-orm";
+import {
+  listTenants,
+  minecraftServers,
+  notificationRoutes,
+  runWithPlatformScope,
+  runWithTenant,
+} from "@guardian/database";
 import { Badge, Card, Stat } from "@/components/ui";
 import { requirePageSession } from "@/server/page";
+import { getOnboardingStatus } from "@/server/onboarding-status";
 
 export const dynamic = "force-dynamic";
 
@@ -13,27 +20,73 @@ export default async function PlatformPage({ searchParams }: { searchParams: Pro
   const { session, services } = await requirePageSession("/platform", { requireTenant: false });
   if (!session.isOwner) redirect("/servers");
   const db = services.database.db;
-  const { items, total } = await listTenants(db, { page, pageSize: 50 });
+  // The identity broker can enumerate only the tenant catalog. Tenant-owned
+  // status details are then fetched under an owner-session-bound platform
+  // assertion for each specific tenant.
+  const catalogDb = services.authDatabase.db;
+  const { items, total } = await listTenants(catalogDb, { page, pageSize: 50 });
   const rows = await Promise.all(
-    items.map(async (tenant) => {
-      const [resolved, usage] = await Promise.all([
-        services.entitlements.resolve(tenant.id).catch(() => null),
-        db
-          .select({ value: count() })
-          .from(minecraftServers)
-          .where(and(eq(minecraftServers.tenantId, tenant.id), isNull(minecraftServers.deletedAt))),
-      ]);
-      return {
-        tenant,
-        plan: resolved?.plan?.name ?? "No plan",
-        servers: usage[0]?.value ?? 0,
-        suspended: tenant.status === "suspended",
-      };
-    }),
+    items.map(async (tenant) =>
+      runWithPlatformScope(() =>
+        runWithTenant(
+          {
+            tenantId: tenant.id,
+            guildId: tenant.guildId,
+            actor: {
+              id: session.user.discordId,
+              sessionId: session.session.id,
+              type: "platform",
+              purpose: "platform",
+            },
+          },
+          async () => {
+            const [resolved, usage, routes] = await Promise.all([
+              services.entitlements.resolve(tenant.id),
+              db
+                .select({ value: count() })
+                .from(minecraftServers)
+                .where(
+                  and(
+                    eq(minecraftServers.tenantId, tenant.id),
+                    eq(minecraftServers.enabled, true),
+                    isNull(minecraftServers.deletedAt),
+                  ),
+                ),
+              db
+                .select({ value: count() })
+                .from(notificationRoutes)
+                .where(
+                  and(
+                    eq(notificationRoutes.tenantId, tenant.id),
+                    eq(notificationRoutes.enabled, true),
+                    isNotNull(notificationRoutes.channelId),
+                  ),
+                ),
+            ]);
+            const onboarding = getOnboardingStatus({
+              botInstalled: tenant.botInstalled,
+              guildId: tenant.guildId,
+              guildName: tenant.name,
+              configuredNotificationRoutes: routes[0]?.value ?? 0,
+              enabledMinecraftServers: usage[0]?.value ?? 0,
+              subscriptionPlan: resolved.plan?.name ?? null,
+              subscriptionStatus: resolved.subscription?.status ?? null,
+            });
+            return {
+              tenant,
+              plan: resolved.plan?.name ?? "No plan",
+              servers: usage[0]?.value ?? 0,
+              onboarding,
+              suspended: tenant.status === "suspended",
+            };
+          },
+        ),
+      ),
+    ),
   );
   const [activeResult, suspendedResult] = await Promise.all([
-    listTenants(db, { status: "active", page: 1, pageSize: 1 }),
-    listTenants(db, { status: "suspended", page: 1, pageSize: 1 }),
+    listTenants(catalogDb, { status: "active", page: 1, pageSize: 1 }),
+    listTenants(catalogDb, { status: "suspended", page: 1, pageSize: 1 }),
   ]);
   const active = activeResult.total;
   const suspended = suspendedResult.total;
@@ -83,7 +136,7 @@ export default async function PlatformPage({ searchParams }: { searchParams: Pro
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800">
-              {rows.map(({ tenant, plan, servers, suspended: isSuspended }) => (
+              {rows.map(({ tenant, plan, servers, onboarding, suspended: isSuspended }) => (
                 <tr key={tenant.id}>
                   <td className="px-3 py-2">
                     <p className="font-medium text-slate-100">{tenant.name ?? tenant.guildId}</p>
@@ -102,7 +155,20 @@ export default async function PlatformPage({ searchParams }: { searchParams: Pro
                   <td className="px-3 py-2 text-slate-300">{plan}</td>
                   <td className="px-3 py-2 text-slate-300">{servers}</td>
                   <td className="px-3 py-2 text-slate-400">
-                    {tenant.onboardingCompletedAt ? "Complete" : "Incomplete"}
+                    <div className="flex items-center gap-2">
+                      <Badge tone={onboarding.complete ? "success" : "warning"}>
+                        {onboarding.percentage}% · {onboarding.complete ? "Complete" : "Incomplete"}
+                      </Badge>
+                    </div>
+                    {onboarding.outstanding.length > 0 ? (
+                      <ul className="mt-1 space-y-0.5 text-xs text-amber-200">
+                        {onboarding.outstanding.map((item) => (
+                          <li key={item.key}>{item.label}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="mt-1 text-xs text-emerald-300">All setup requirements are present.</p>
+                    )}
                   </td>
                   <td className="px-3 py-2 text-xs text-slate-500">
                     {tenant.createdAt.toISOString().slice(0, 10)}
@@ -118,9 +184,17 @@ export default async function PlatformPage({ searchParams }: { searchParams: Pro
           </table>
         </div>
         <div className="mt-4 flex items-center gap-4 text-sm text-slate-400">
-          {page > 1 && <Link href={`/platform?page=${page - 1}`} className="text-sky-400 hover:underline">Previous</Link>}
+          {page > 1 && (
+            <Link href={`/platform?page=${page - 1}`} className="text-sky-400 hover:underline">
+              Previous
+            </Link>
+          )}
           <span>Page {page}</span>
-          {page * 50 < total && <Link href={`/platform?page=${page + 1}`} className="text-sky-400 hover:underline">Next</Link>}
+          {page * 50 < total && (
+            <Link href={`/platform?page=${page + 1}`} className="text-sky-400 hover:underline">
+              Next
+            </Link>
+          )}
         </div>
       </Card>
     </div>

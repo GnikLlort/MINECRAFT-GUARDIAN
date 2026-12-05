@@ -1,6 +1,6 @@
 # Deployment on a native Ubuntu VPS
 
-> **Security status:** Do not deploy this revision as a public multi-tenant SaaS. Critical isolation and Discord installation issues remain; see [SECURITY_REPAIR_STATUS.md](SECURITY_REPAIR_STATUS.md). The instructions below are an operational reference, not a production-readiness certification.
+> **Security status:** The tenant isolation repair is incomplete and not production-approved. Production catalog/data inspection, global operations, queue ACLs and upgrade/rollback rehearsal remain open. See [SECURITY_REPAIR_STATUS.md](SECURITY_REPAIR_STATUS.md). The instructions below are an operational reference, not a production-readiness certification.
 
 This is the supported production deployment: Ubuntu 24.04 LTS (or 22.04), Node
 24 LTS, pnpm, PostgreSQL and systemd. **Docker is not required.** The Compose
@@ -10,13 +10,13 @@ them.
 
 Everything runs as the unprivileged `guardian` user from `/opt/guardian`:
 
-| Unit                         | Process                                                        |
-| ---------------------------- | -------------------------------------------------------------- |
-| `guardian-migrate.service`   | one-shot: applies database migrations                          |
-| `guardian-owner.service`     | one-shot: bootstraps the immutable owner and the legacy tenant |
-| `guardian-bot.service`       | Discord gateway bot (one process, one runtime per guild)       |
-| `guardian-worker.service`    | pg-boss worker: Minecraft checks, expiry, retries, backups     |
-| `guardian-dashboard.service` | Next.js dashboard currently binds `0.0.0.0:3000`                          |
+| Unit                         | Process                                                            |
+| ---------------------------- | ------------------------------------------------------------------ |
+| `guardian-migrate.service`   | one-shot: applies database migrations                              |
+| `guardian-owner.service`     | legacy one-shot; blocked pending a restricted bootstrap capability |
+| `guardian-bot.service`       | Discord gateway bot (one process, one runtime per guild)           |
+| `guardian-worker.service`    | pg-boss worker: Minecraft checks, expiry, retries, backups         |
+| `guardian-dashboard.service` | Next.js dashboard currently binds `0.0.0.0:3000`                   |
 
 The current dashboard start script binds `0.0.0.0:3000`; firewall that port from external access and use a local reverse proxy. The script currently hardcodes the host and port. A reverse proxy terminates TLS in front of the dashboard. Caddy and nginx
 examples are at the end of this document; any proxy that sets `X-Forwarded-For`
@@ -101,35 +101,31 @@ and follow a reviewed upgrade plan instead of removing files.
 
 ## 3. Configuration
 
-```sh
-sudo -u guardian cp /opt/guardian/.env.example /opt/guardian/.env
-sudo -u guardian chmod 600 /opt/guardian/.env
-sudo -u guardian ln -s /opt/guardian/.env /etc/guardian/guardian.env
-```
+Create `/etc/guardian/guardian-common.env` for non-database settings, then create separate root-owned files for each direct database login. Do not deploy a repository `.env`: the application loads it as a local development fallback and it could silently repopulate credentials that a unit is meant to lack.
 
-Fill in every value. The multi-tenant deployment needs:
+- `guardian-dashboard.env`: `APP_DATABASE_URL` and `AUTH_DATABASE_URL`
+- `guardian-bot.env`: `BOT_DATABASE_URL`
+- `guardian-worker.env`: `WORKER_DATABASE_URL`
+- `guardian-migrate.env`: `MIGRATION_DATABASE_URL` only
 
-| Variable                                                      | Notes                                                                                                                                                                  |
-| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `APP_URL`, `APP_HOSTNAME`                                     | Public HTTPS origin. The OAuth2 redirect URI is derived from it.                                                                                                       |
-| `DATABASE_URL`                                                | `postgres://guardian:PASSWORD@127.0.0.1:5432/guardian`                                                                                                                 |
-| `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_TOKEN` | Discord application and bot credentials.                                                                                                                               |
-| `OWNER_DISCORD_ID`                                            | Immutable platform owner. It is the only account that can open the read-only `/platform` console. It is not a tenant role and gives no access to a server's dashboard. |
-| `SESSION_SECRET`                                              | `openssl rand -base64 48`. Rotating it signs every session out.                                                                                                        |
-| `BACKUP_ENCRYPTION_KEY`                                       | `openssl rand -base64 32`. Store a copy off-host.                                                                                                                      |
-| `TRUST_PROXY_HOPS`                                            | `1` behind Caddy/nginx on the same host.                                                                                                                               |
-| `DISCORD_GUILD_ID`                                            | **Optional.** Only for a single-server (pre-multi-tenant) installation; see §8.                                                                                        |
+The common file contains the Discord credentials, owner ID, dashboard/session/backup settings, and signed tenant-context key. Install all files as `root:root`, mode `0600`; systemd reads them before dropping privileges. Keep the migration file inaccessible to bot, worker, and dashboard units. The legacy owner unit is blocked and is not part of the approved startup sequence.
 
-Generate the three secrets with:
+Use `.env.example` as a reference for values, not as a shared production environment file. Production URLs must connect directly as `guardian_app`, `guardian_auth`, `guardian_bot`, `guardian_worker`, and `guardian_migrator` respectively. `AUTH_DATABASE_URL` is dashboard-only and uses a separate, ACL-limited identity role. `DATABASE_URL` is a local/development fallback, not a production runtime login.
 
-```sh
-openssl rand -hex 24     # POSTGRES password
-openssl rand -base64 48  # SESSION_SECRET
-openssl rand -base64 32  # BACKUP_ENCRYPTION_KEY
-```
+Shared settings include:
 
-The dashboard reads `.env` through `dotenv` from the working directory, which
-is why the units `EnvironmentFile` the same file. Keep one source of truth.
+| Variable                                                      | Notes                                                                                                                                        |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `APP_URL`, `APP_HOSTNAME`                                     | Public HTTPS origin. The OAuth2 redirect URI is derived from it.                                                                             |
+| `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_TOKEN` | Discord application and bot credentials.                                                                                                     |
+| `OWNER_DISCORD_ID`                                            | Immutable platform owner. It is the only account that can open `/platform`; this gives no access to a server's dashboard without membership. |
+| `SESSION_SECRET`                                              | `openssl rand -base64 48`. Rotating it signs every session out.                                                                              |
+| `TENANT_CONTEXT_SIGNING_KEY`, `TENANT_CONTEXT_KEY_ID`         | At least 32 random bytes and a key ID; store only in protected service credentials.                                                          |
+| `BACKUP_ENCRYPTION_KEY`                                       | `openssl rand -base64 32`. Store a copy off-host.                                                                                            |
+| `TRUST_PROXY_HOPS`                                            | `1` behind Caddy/nginx on the same host.                                                                                                     |
+| `DISCORD_GUILD_ID`                                            | **Optional.** Only for a single-server (pre-multi-tenant) installation; see §8.                                                              |
+
+Use separate random passwords for each PostgreSQL role. The provisioning-only `GUARDIAN_*_PASSWORD` values and trusted administrator URL must be supplied through a protected one-shot procedure, never stored in the common/runtime environment files.
 
 ## 4. Install dependencies and build
 
@@ -144,25 +140,18 @@ to `apps/dashboard` or the workspace packages).
 
 ## 5. Database
 
-```sh
-sudo -u guardian bash -lc 'cd /opt/guardian && pnpm db:migrate'
-sudo -u guardian bash -lc 'cd /opt/guardian && pnpm db:status'
-```
+**Do not run this against production until the security deployment gates are approved.** The role provisioner must run under a trusted PostgreSQL administrator against a backup-restored rehearsal database before the migrator can execute migration `0008`. It creates direct runtime logins and installs `pgcrypto`; after migrations, provision again to load the signed context key. See [DATABASE_SECURITY_DEPLOYMENT.md](DATABASE_SECURITY_DEPLOYMENT.md) for catalog snapshots, data checks, backup/restore, upgrade and rollback gates. Do not use the application's `guardian` database login to provision roles unless its PostgreSQL capabilities have been separately reviewed.
 
-The first run applies `0000`–`0005`. Migration `0004_multi_tenant.sql` also
-performs the one-time data migration described in
-[docs/MULTI_TENANT_REPORT.md](MULTI_TENANT_REPORT.md#3-data-migration).
-
-Bootstrap the immutable owner (idempotent, safe to re-run):
+On a rehearsal database, first run `pnpm db:security-provision-roles` with a protected, temporary provisioning environment containing the trusted admin URL, five distinct `GUARDIAN_*_PASSWORD` values, owner ID, and signing key. Then use the migrator-only environment file for:
 
 ```sh
-sudo -u guardian bash -lc 'cd /opt/guardian && pnpm bootstrap'
-pnpm owner:verify          # from /opt/guardian, as guardian
+sudo systemctl start guardian-migrate.service
+sudo journalctl -u guardian-migrate.service -n 100 --no-pager
 ```
 
-`bootstrap` also creates the compatibility tenant for the legacy
-`DISCORD_GUILD_ID` guild when one is configured, so an existing single-server
-installation keeps its data and its owner access without any manual SQL.
+The migrations include `0000`–`0008`. Migration `0004_multi_tenant.sql` performs the legacy data migration described in [docs/MULTI_TENANT_REPORT.md](MULTI_TENANT_REPORT.md#3-data-migration); `0007` checks and adds same-tenant Minecraft parent references; `0008` replaces caller-GUC RLS policies with verified signed context. Provision roles again after `0008` so private verification keys are installed. Validate the exact sequence, ownership handoff, and rollback on a restored production-like copy before scheduling live work.
+
+**Do not run `guardian-owner.service` or `pnpm bootstrap` with the restricted runtime URLs.** That legacy command still combines migrations and global owner writes; no reviewed bootstrap-only database capability is implemented. Dashboard and bot startup no longer attempt unscoped owner writes. Existing installations must preserve/verify their migrated owner and tenant records using a separately reviewed administrator procedure; first-tenant creation and owner bootstrap remain deployment blockers.
 
 ## 6. systemd
 
@@ -179,8 +168,7 @@ systemctl status guardian-dashboard guardian-bot guardian-worker
 journalctl -u guardian-dashboard -f
 ```
 
-The services restart on failure. `guardian-migrate` and `guardian-owner` are
-`Type=oneshot`; start them explicitly (see §10) rather than enabling them.
+The services restart on failure. `guardian-migrate` is `Type=oneshot` and should be started explicitly only after the security rehearsal. `guardian-owner` is a legacy, blocked unit and must not be started until its privileged bootstrap path is replaced.
 
 ## 7. Reverse proxy and TLS
 
@@ -221,19 +209,7 @@ production.
 
 ## 8. Migrating an existing single-guild installation
 
-An installation that predates multi-tenancy keeps working:
-
-1. Keep `DISCORD_GUILD_ID` set to the guild the bot already serves.
-2. Run `pnpm db:migrate` (applies `0004`/`0005`).
-3. Run `pnpm bootstrap`.
-
-The migration creates one tenant for that guild, copies the owner and the
-existing staff roles into `tenant_members`, backfills `tenant_id` on all 45
-tenant-owned tables, copies `app_settings` into `tenant_settings`, subscribes
-the tenant to the `free` plan and links the existing data to it. No rows are
-deleted. `DISCORD_GUILD_ID` then only acts as the fallback guild for code
-paths that run outside a tenant scope; once every guild has been installed
-through the dashboard it can be removed.
+Keep the original `DISCORD_GUILD_ID` and use a restored copy for any rehearsal. Do not run `pnpm db:migrate` or `pnpm bootstrap` against production as a shortcut: role provisioning, `0007`/`0008` lock and data checks, and an approved owner/bootstrap capability must all be validated first. Migration `0004` creates the initial tenant and copies legacy roles/data; later migrations enforce same-tenant Minecraft references and authenticated RLS context. The owner/bootstrap operation remains blocked under restricted runtime credentials. Do not remove or rewrite legacy rows to bypass the review gates.
 
 ## 9. Operations
 
@@ -241,9 +217,9 @@ through the dashboard it can be removed.
 | ----------------------- | ---------------------------------------------------------------------------- |
 | Status                  | `systemctl status guardian-dashboard guardian-bot guardian-worker`           |
 | Logs                    | `journalctl -u guardian-bot -f` (repeat for worker/dashboard)                |
-| Apply migrations        | `sudo systemctl start guardian-migrate`                                      |
-| Migration status        | `sudo -u guardian bash -lc 'cd /opt/guardian && pnpm db:status'`             |
-| Owner status / verify   | `pnpm owner:status`, `pnpm owner:verify` (as `guardian`)                     |
+| Apply migrations        | Not approved for production until the security rehearsal gates are closed    |
+| Migration status        | `journalctl -u guardian-migrate.service` after an approved rehearsal         |
+| Owner status / verify   | Blocked pending a restricted bootstrap/admin capability                      |
 | Register slash commands | `pnpm commands:register` (`--global` for all guilds)                         |
 | Create a backup now     | `pnpm backup:create`                                                         |
 | Verify / list / prune   | `pnpm backup:verify <file>`, `pnpm backup:list`, `pnpm backup:prune`         |

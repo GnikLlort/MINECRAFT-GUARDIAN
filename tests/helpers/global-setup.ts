@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import EmbeddedPostgres from "embedded-postgres";
 import { createDatabase, runMigrations } from "../../packages/database/src/index.js";
+import { provisionDatabaseRoles } from "../../scripts/security/provision-database-roles.js";
 
 export const TEMPLATE_DB = "guardian_template";
 
@@ -54,17 +55,42 @@ export default async function setup({
 
   const adminUrl = `postgres://guardian:guardian@127.0.0.1:${port}/postgres`;
   await pg.createDatabase(TEMPLATE_DB);
+  const templateUrl = `postgres://guardian:guardian@127.0.0.1:${port}/${TEMPLATE_DB}`;
+  const contextSigningKey = Buffer.from("integration-test-tenant-context-key-is-32-bytes-minimum");
+  const rolePasswords = {
+    migrator: "guardian_migrator_test_only",
+    app: "guardian_app_test_only",
+    auth: "guardian_auth_test_only",
+    bot: "guardian_bot_test_only",
+    worker: "guardian_worker_test_only",
+  };
+  await provisionDatabaseRoles({
+    adminUrl: templateUrl,
+    passwords: rolePasswords,
+    signingKey: contextSigningKey,
+    signingKeyId: "current",
+    ownerDiscordId: "100000000000000001",
+  });
 
   const template = createDatabase({
-    connectionString: `postgres://guardian:guardian@127.0.0.1:${port}/${TEMPLATE_DB}`,
-    max: 2,
+    connectionString: templateUrl,
+    max: 1,
     applicationName: "guardian-migrate",
+    sessionRole: "guardian_schema_owner",
   });
   try {
+    await template.pool.query("SET ROLE guardian_schema_owner");
     await runMigrations(template.db);
   } finally {
     await template.close();
   }
+  await provisionDatabaseRoles({
+    adminUrl: templateUrl,
+    passwords: rolePasswords,
+    signingKey: contextSigningKey,
+    signingKeyId: "current",
+    ownerDiscordId: "100000000000000001",
+  });
 
   provide("pgAdminUrl", adminUrl);
 

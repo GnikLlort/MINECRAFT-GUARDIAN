@@ -134,6 +134,8 @@ export const oauthStates = pgTable(
     stateHash: text("state_hash").notNull().unique(),
     purpose: oauthPurposeEnum("purpose").notNull(),
     redirectPath: text("redirect_path"),
+    /** Authenticated Discord account that initiated bot installation. */
+    discordUserId: text("discord_user_id"),
     /** Verification session this login belongs to (verification flow only). */
     verificationSessionId: uuid("verification_session_id"),
     ipAddress: text("ip_address"),
@@ -141,7 +143,10 @@ export const oauthStates = pgTable(
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
     consumedAt: timestamp("consumed_at", { withTimezone: true }),
   },
-  (table) => [index("oauth_states_expires_idx").on(table.expiresAt)],
+  (table) => [
+    index("oauth_states_expires_idx").on(table.expiresAt),
+    index("oauth_states_discord_user_id_idx").on(table.discordUserId),
+  ],
 );
 
 /* -------------------------------------------------------------------------- */

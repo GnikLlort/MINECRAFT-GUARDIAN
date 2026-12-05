@@ -11,14 +11,20 @@ import { ConfigurationError, type LogLevel } from "@guardian/shared";
 const SNOWFLAKE = /^\d{17,20}$/;
 
 /** Cloudflare's public test keys. They must never run in production. */
-const TURNSTILE_TEST_KEY_PREFIXES = ["1x00000000000000000000", "2x00000000000000000000", "3x00000000000000000000"];
+const TURNSTILE_TEST_KEY_PREFIXES = [
+  "1x00000000000000000000",
+  "2x00000000000000000000",
+  "3x00000000000000000000",
+];
 const EXAMPLE_SECRETS = ["change-me", "changeme", "replace-me", "your-secret-here", "example"];
 
 const envBoolean = (defaultValue: boolean) =>
   z
     .enum(["true", "false", "1", "0", "yes", "no"])
     .optional()
-    .transform((value) => (value === undefined ? defaultValue : value === "true" || value === "1" || value === "yes"));
+    .transform((value) =>
+      value === undefined ? defaultValue : value === "true" || value === "1" || value === "yes",
+    );
 
 const envInt = (defaultValue: number, min: number, max: number) =>
   z
@@ -55,7 +61,17 @@ const baseSchema = z.object({
   APP_URL: appUrl,
   /** Optional; must match the host of APP_URL when provided. */
   APP_HOSTNAME: z.string().min(1).optional(),
-  DATABASE_URL: postgresUrl,
+  DATABASE_URL: postgresUrl.optional(),
+  APP_DATABASE_URL: postgresUrl.optional(),
+  AUTH_DATABASE_URL: postgresUrl.optional(),
+  BOT_DATABASE_URL: postgresUrl.optional(),
+  WORKER_DATABASE_URL: postgresUrl.optional(),
+  MIGRATION_DATABASE_URL: postgresUrl.optional(),
+  TENANT_CONTEXT_SIGNING_KEY: z.string().optional(),
+  TENANT_CONTEXT_KEY_ID: z
+    .string()
+    .regex(/^[a-zA-Z0-9_-]{1,64}$/)
+    .default("current"),
   /**
    * Optional. A single-guild installation keeps it for compatibility; a
    * multi-tenant deployment serves every guild the bot is installed in.
@@ -121,7 +137,19 @@ export interface BaseConfig {
   /** APP_URL without a trailing slash. */
   appUrl: string;
   appHostname: string;
+  /** Dashboard/application tenant-data login (guardian_app). */
   databaseUrl: string;
+  /** Dashboard identity/auth login; narrowly granted and isolated from tenant business tables. */
+  authDatabaseUrl: string;
+  /** Bot-specific restricted login (guardian_bot), separate from dashboard. */
+  botDatabaseUrl: string;
+  /** Worker-specific restricted login (guardian_worker). */
+  workerDatabaseUrl: string;
+  /** Restricted migration login, used only by the migration CLI. */
+  migrationDatabaseUrl: string;
+  /** HMAC assertion key; never placed in the PostgreSQL role or SQL environment. */
+  tenantContextSigningKey: Buffer | null;
+  tenantContextKeyId: string;
   discordGuildId: string;
   /** The immutable owner identity. Compared to OAuth2 user IDs only. */
   ownerDiscordId: string;
@@ -200,7 +228,9 @@ function normaliseAppUrl(url: string): string {
 
 function decodeBackupKey(value: string): Buffer {
   const trimmed = value.trim();
-  const buffer = /^[0-9a-fA-F]{64}$/.test(trimmed) ? Buffer.from(trimmed, "hex") : Buffer.from(trimmed, "base64");
+  const buffer = /^[0-9a-fA-F]{64}$/.test(trimmed)
+    ? Buffer.from(trimmed, "hex")
+    : Buffer.from(trimmed, "base64");
   if (buffer.length !== 32) {
     throw new ConfigurationError(
       "BACKUP_ENCRYPTION_KEY must decode to exactly 32 bytes (base64 or 64 hex characters). Generate one with: openssl rand -base64 32",
@@ -209,11 +239,57 @@ function decodeBackupKey(value: string): Buffer {
   return buffer;
 }
 
+function decodeTenantContextKey(value: string | undefined): Buffer | null {
+  if (!value?.trim()) return null;
+  const trimmed = value.trim();
+  const key = /^[0-9a-fA-F]{64}$/.test(trimmed)
+    ? Buffer.from(trimmed, "hex")
+    : Buffer.from(trimmed, "base64");
+  if (key.length < 32) {
+    throw new ConfigurationError(
+      "TENANT_CONTEXT_SIGNING_KEY must decode to at least 32 bytes (base64 or 64 hex characters). Generate with: openssl rand -base64 32",
+    );
+  }
+  return key;
+}
+
+function postgresRoleName(connectionString: string, label: string): string {
+  try {
+    return decodeURIComponent(new URL(connectionString).username);
+  } catch {
+    throw new ConfigurationError(`${label} must be a valid PostgreSQL connection URL`);
+  }
+}
+
 function toBase(raw: z.infer<typeof baseSchema>): BaseConfig {
   const appUrlValue = normaliseAppUrl(raw.APP_URL);
   const urlHost = new URL(appUrlValue).host;
+  const anyDatabaseUrl =
+    raw.APP_DATABASE_URL ??
+    raw.AUTH_DATABASE_URL ??
+    raw.BOT_DATABASE_URL ??
+    raw.WORKER_DATABASE_URL ??
+    raw.MIGRATION_DATABASE_URL ??
+    raw.DATABASE_URL;
+  if (!anyDatabaseUrl) {
+    throw new ConfigurationError("Set the database URL required by this service");
+  }
+  const databaseUrl = raw.APP_DATABASE_URL ?? raw.DATABASE_URL ?? anyDatabaseUrl;
+  const authDatabaseUrl = raw.AUTH_DATABASE_URL ?? raw.APP_DATABASE_URL ?? raw.DATABASE_URL ?? anyDatabaseUrl;
+  const botDatabaseUrl = raw.BOT_DATABASE_URL ?? raw.APP_DATABASE_URL ?? raw.DATABASE_URL ?? anyDatabaseUrl;
+  const workerDatabaseUrl =
+    raw.WORKER_DATABASE_URL ?? raw.APP_DATABASE_URL ?? raw.DATABASE_URL ?? anyDatabaseUrl;
+  const migrationDatabaseUrl = raw.MIGRATION_DATABASE_URL ?? raw.DATABASE_URL ?? anyDatabaseUrl;
+  const tenantContextSigningKey = decodeTenantContextKey(raw.TENANT_CONTEXT_SIGNING_KEY);
+  if (raw.NODE_ENV === "production") {
+    if (!tenantContextSigningKey) {
+      throw new ConfigurationError("Production requires TENANT_CONTEXT_SIGNING_KEY");
+    }
+  }
   if (raw.APP_HOSTNAME && raw.APP_HOSTNAME !== urlHost) {
-    throw new ConfigurationError(`APP_HOSTNAME (${raw.APP_HOSTNAME}) must match the host of APP_URL (${urlHost})`);
+    throw new ConfigurationError(
+      `APP_HOSTNAME (${raw.APP_HOSTNAME}) must match the host of APP_URL (${urlHost})`,
+    );
   }
   return {
     nodeEnv: raw.NODE_ENV,
@@ -223,7 +299,13 @@ function toBase(raw: z.infer<typeof baseSchema>): BaseConfig {
     logLevel: raw.LOG_LEVEL,
     appUrl: appUrlValue,
     appHostname: raw.APP_HOSTNAME ?? urlHost,
-    databaseUrl: raw.DATABASE_URL,
+    databaseUrl,
+    authDatabaseUrl,
+    botDatabaseUrl,
+    workerDatabaseUrl,
+    migrationDatabaseUrl,
+    tenantContextSigningKey,
+    tenantContextKeyId: raw.TENANT_CONTEXT_KEY_ID,
     discordGuildId: raw.DISCORD_GUILD_ID ?? "",
     ownerDiscordId: raw.OWNER_DISCORD_ID,
   };
@@ -239,6 +321,12 @@ export function loadBotConfig(env: EnvSource = process.env): BotConfig {
   const parsed = botSchema.safeParse(env);
   if (!parsed.success) fail("bot", parsed.error.issues);
   const raw = parsed.data;
+  if (raw.NODE_ENV === "production") {
+    if (!raw.BOT_DATABASE_URL) throw new ConfigurationError("Production bot requires BOT_DATABASE_URL");
+    if (postgresRoleName(raw.BOT_DATABASE_URL, "BOT_DATABASE_URL") !== "guardian_bot") {
+      throw new ConfigurationError("BOT_DATABASE_URL must connect directly as guardian_bot");
+    }
+  }
   return {
     ...toBase(raw),
     discordToken: raw.DISCORD_TOKEN,
@@ -255,6 +343,20 @@ export function loadDashboardConfig(env: EnvSource = process.env): DashboardConf
   const raw = parsed.data;
 
   if (raw.NODE_ENV === "production") {
+    if (!raw.APP_DATABASE_URL) {
+      throw new ConfigurationError("Production dashboard requires APP_DATABASE_URL for tenant data");
+    }
+    if (!raw.AUTH_DATABASE_URL) {
+      throw new ConfigurationError(
+        "Production dashboard requires AUTH_DATABASE_URL for the restricted identity role",
+      );
+    }
+    if (postgresRoleName(raw.AUTH_DATABASE_URL, "AUTH_DATABASE_URL") !== "guardian_auth") {
+      throw new ConfigurationError("AUTH_DATABASE_URL must connect directly as guardian_auth");
+    }
+    if (postgresRoleName(raw.APP_DATABASE_URL!, "APP_DATABASE_URL") !== "guardian_app") {
+      throw new ConfigurationError("APP_DATABASE_URL must connect directly as guardian_app");
+    }
     if (raw.AUTH_DEV_BYPASS) {
       throw new ConfigurationError("AUTH_DEV_BYPASS must not be enabled in production");
     }
@@ -291,6 +393,14 @@ export function loadWorkerConfig(env: EnvSource = process.env): WorkerConfig {
   const parsed = workerSchema.safeParse(env);
   if (!parsed.success) fail("worker", parsed.error.issues);
   const raw = parsed.data;
+  if (raw.NODE_ENV === "production") {
+    if (!raw.WORKER_DATABASE_URL) {
+      throw new ConfigurationError("Production worker requires WORKER_DATABASE_URL");
+    }
+    if (postgresRoleName(raw.WORKER_DATABASE_URL, "WORKER_DATABASE_URL") !== "guardian_worker") {
+      throw new ConfigurationError("WORKER_DATABASE_URL must connect directly as guardian_worker");
+    }
+  }
   return {
     ...toBase(raw),
     discordToken: raw.DISCORD_TOKEN,
@@ -386,10 +496,7 @@ export const DISCORD_BOT_REQUIRED_PERMISSIONS = [
 ] as const satisfies readonly (keyof typeof DISCORD_PERMISSION_BITS)[];
 
 export function discordBotPermissionsBitfield(): bigint {
-  return DISCORD_BOT_REQUIRED_PERMISSIONS.reduce(
-    (mask, name) => mask | DISCORD_PERMISSION_BITS[name],
-    0n,
-  );
+  return DISCORD_BOT_REQUIRED_PERMISSIONS.reduce((mask, name) => mask | DISCORD_PERMISSION_BITS[name], 0n);
 }
 
 /** URL of Discord's bot authorisation screen (the "Add to Discord" flow). */

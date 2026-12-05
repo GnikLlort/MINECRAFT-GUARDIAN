@@ -42,6 +42,18 @@ export async function withServices(run: (deps: RouteDeps) => Promise<Response>):
   // without a tenant (login, health, platform console) run outside one, where
   // tenant-owned queries fail closed.
   return deps.session?.tenant
-    ? runWithTenant({ tenantId: deps.session.tenant.id, guildId: deps.session.tenant.guildId }, execute)
+    ? runWithTenant(
+        {
+          tenantId: deps.session.tenant.id,
+          guildId: deps.session.tenant.guildId,
+          actor: {
+            id: deps.session.user.discordId,
+            sessionId: deps.session.session.id,
+            type: "discord",
+            purpose: "user",
+          },
+        },
+        execute,
+      )
     : execute();
 }
