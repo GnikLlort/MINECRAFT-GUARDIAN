@@ -194,6 +194,30 @@ describe("authenticated PostgreSQL tenant context using direct restricted logins
     }
   });
 
+  it("lets the worker manage global scheduled-job mirrors but not unscoped tenant rows", async () => {
+    const jobKey = `worker-global-test-${randomUUID()}`;
+    await workerRuntime.pool.query(
+      `INSERT INTO scheduled_jobs (queue, job_key, cron, enabled)
+       VALUES ('maintenance.prune', $1, '0 0 * * *', true)`,
+      [jobKey],
+    );
+    const globalRow = await workerRuntime.pool.query<{ tenant_id: string | null }>(
+      "SELECT tenant_id FROM scheduled_jobs WHERE job_key = $1",
+      [jobKey],
+    );
+    expect(globalRow.rows).toEqual([{ tenant_id: null }]);
+
+    await expect(
+      workerRuntime.pool.query(
+        `INSERT INTO scheduled_jobs (tenant_id, queue, job_key, cron, enabled)
+         VALUES ($1, 'maintenance.prune', $2, '0 0 * * *', true)`,
+        [TEST_TENANT_ID, `${jobKey}-tenant`],
+      ),
+    ).rejects.toThrow(/row-level security/);
+
+    await workerRuntime.pool.query("DELETE FROM scheduled_jobs WHERE job_key = $1", [jobKey]);
+  });
+
   it("discovers only minimal guild and active-tenant metadata through restricted runtime capabilities", async () => {
     expect(await discoverBotTenant(botRuntime.db, TEST_TENANT_GUILD_ID)).toMatchObject({
       id: TEST_TENANT_ID,

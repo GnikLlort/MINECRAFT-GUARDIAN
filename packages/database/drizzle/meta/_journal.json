@@ -78,6 +78,13 @@
       "when": 1796472004000,
       "tag": "0010_authorized_tenant_bootstrap",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796472005000,
+      "tag": "0011_worker_global_scheduled_jobs",
+      "breakpoints": true
     }
   ]
 }
