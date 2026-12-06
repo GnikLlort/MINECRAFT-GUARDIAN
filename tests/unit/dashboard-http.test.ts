@@ -12,6 +12,8 @@ import { AppError } from "@guardian/shared";
 import {
   clearCookie,
   csrfCookie,
+  guard,
+  isResponse,
   json,
   parseUuid,
   queryInt,
@@ -71,6 +73,29 @@ describe("cookie serialisation", () => {
     expect(clearCookie(SESSION_COOKIE_NAME, true)).toBe(
       `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure`,
     );
+  });
+});
+
+describe("route guards", () => {
+  it("allows authenticated tenant-optional routes without a role in the selected tenant", async () => {
+    const session = {
+      session: { discordId: "100000000000000001" },
+      tenant: { id: "tenant-id", status: "active" },
+      permissions: [],
+    };
+    const deps = {
+      services: { config: { ownerDiscordId: "900000000000000001" } },
+      session,
+    } as never;
+
+    const optional = await guard(new Request("https://guardian.test/api/install/start"), deps, {
+      tenantOptional: true,
+    });
+    expect(isResponse(optional)).toBe(false);
+
+    const tenantRoute = await guard(new Request("https://guardian.test/api/private"), deps);
+    expect(isResponse(tenantRoute)).toBe(true);
+    if (isResponse(tenantRoute)) expect(tenantRoute.status).toBe(403);
   });
 });
 
