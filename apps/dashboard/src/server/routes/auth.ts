@@ -65,7 +65,8 @@ export function handleCallback(request: Request, deps: RouteDeps): Promise<Respo
 
     // The purpose is read without consuming the state, so a state that
     // belongs to the other flow is still valid when its handler runs.
-    const stateRow = state.length >= 16 ? await findOAuthState(services.database.db, hashToken(state)) : null;
+    const stateRow =
+      state.length >= 16 ? await findOAuthState(services.authDatabase.db, hashToken(state)) : null;
     if (stateRow?.purpose === "verification") {
       const linkToken = readCookie(request.headers.get("cookie"), VERIFY_COOKIE_NAME);
       let result: { ok: boolean; code?: string };

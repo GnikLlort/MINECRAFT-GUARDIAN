@@ -1,5 +1,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { ensureTenant, getTenantById, getTenantMember, type Database } from "@guardian/database";
+import {
+  createDatabase,
+  ensureTenant,
+  getTenantById,
+  getTenantMember,
+  type Database,
+  type DatabaseHandle,
+} from "@guardian/database";
 import { createLogger } from "@guardian/shared";
 import {
   DISCORD_BOT_REQUIRED_PERMISSIONS,
@@ -16,25 +23,62 @@ import {
 
 let testDb: TestDatabase;
 let db: Database;
+let appRuntime: DatabaseHandle;
+let authRuntime: DatabaseHandle;
+let installerSessionId: string;
+const CONTEXT_KEY = Buffer.from("integration-test-tenant-context-key-is-32-bytes-minimum");
+const APP_PASSWORD = "guardian_app_test_only";
+const AUTH_PASSWORD = "guardian_auth_test_only";
 const guildB = "900000000000000002";
 const bot = "900000000000000003";
 const role = "900000000000000004";
 const logger = createLogger({ service: "install-refresh-test", level: "fatal" });
 
+function urlForRole(databaseUrl: string, roleName: string, password: string): string {
+  const url = new URL(databaseUrl);
+  url.username = roleName;
+  url.password = password;
+  return url.toString();
+}
+
 beforeAll(async () => {
   testDb = await createTestDatabase();
   db = testDb.handle.db;
+  appRuntime = createDatabase({
+    connectionString: urlForRole(testDb.url, "guardian_app", APP_PASSWORD),
+    max: 2,
+    tenantContextSecret: CONTEXT_KEY,
+    tenantContextRole: "guardian_app",
+    tenantContextKeyId: "current",
+  });
+  authRuntime = createDatabase({
+    connectionString: urlForRole(testDb.url, "guardian_auth", AUTH_PASSWORD),
+    max: 2,
+  });
 });
 afterAll(async () => {
+  await appRuntime?.close();
+  await authRuntime?.close();
   await testDb.stop();
 });
 beforeEach(async () => {
   await testDb.reset();
+  const user = await testDb.handle.pool.query<{ id: string }>(
+    "INSERT INTO users (discord_id) VALUES ($1) RETURNING id",
+    ["900000000000000008"],
+  );
+  const session = await testDb.handle.pool.query<{ id: string }>(
+    `INSERT INTO dashboard_sessions (token_hash, user_id, discord_id, tenant_id, csrf_token, expires_at)
+     VALUES ('install-session-test', $1, $2, $3, 'csrf-test', now() + interval '1 day') RETURNING id`,
+    [user.rows[0]!.id, "900000000000000008", TEST_TENANT_ID],
+  );
+  installerSessionId = session.rows[0]!.id;
 });
 
 function service(fetchImpl: typeof fetch): TenantInstallService {
   return new TenantInstallService({
     db,
+    authDb: db,
     botToken: "test-token",
     clientId: bot,
     appUrl: "https://example.test",
@@ -42,6 +86,18 @@ function service(fetchImpl: typeof fetch): TenantInstallService {
     fetchImpl,
   });
 }
+function restrictedService(fetchImpl: typeof fetch): TenantInstallService {
+  return new TenantInstallService({
+    db: appRuntime.db,
+    authDb: authRuntime.db,
+    botToken: "test-token",
+    clientId: bot,
+    appUrl: "https://example.test",
+    logger,
+    fetchImpl,
+  });
+}
+
 function response(value: unknown, status = 200): Response {
   return Response.json(value, { status });
 }
@@ -125,18 +181,22 @@ describe("Discord bot installation completion", () => {
   const guildOwner = "900000000000000010";
 
   async function started() {
-    return service(async () => response({})).begin({ discordUserId: installer, guildId: targetGuild });
+    return restrictedService(async () => response({})).begin({
+      discordUserId: installer,
+      guildId: targetGuild,
+    });
   }
 
   it("binds state to the initiating Discord user and rejects an account switch", async () => {
     const flow = await started();
     await expect(
-      service(async () => {
+      restrictedService(async () => {
         throw new Error("Discord must not be called for a switched account");
       }).complete({
         state: flow.state,
         guildId: targetGuild,
         installerDiscordId: "900000000000000011",
+        sessionId: installerSessionId,
         cookieStateHash: flow.stateHash,
       }),
     ).rejects.toThrow(/account changed/);
@@ -165,10 +225,11 @@ describe("Discord bot installation completion", () => {
       throw new Error(`unexpected request ${path}`);
     };
 
-    const result = await service(fetchImpl).complete({
+    const result = await restrictedService(fetchImpl).complete({
       state: flow.state,
       guildId: targetGuild,
       installerDiscordId: installer,
+      sessionId: installerSessionId,
       cookieStateHash: flow.stateHash,
     });
     expect(result.created).toBe(true);
@@ -184,10 +245,11 @@ describe("Discord bot installation completion", () => {
       `/guilds/${targetGuild}/roles`,
     ]);
     await expect(
-      service(fetchImpl).complete({
+      restrictedService(fetchImpl).complete({
         state: flow.state,
         guildId: targetGuild,
         installerDiscordId: installer,
+        sessionId: installerSessionId,
         cookieStateHash: flow.stateHash,
       }),
     ).rejects.toThrow(/state/i);
@@ -196,11 +258,12 @@ describe("Discord bot installation completion", () => {
   it("does not provision a tenant when the bot is absent from the selected guild", async () => {
     const flow = await started();
     const before = await testDb.handle.pool.query<{ count: string }>("SELECT count(*) FROM tenants");
-    const result = await service(async () => response({ message: "unknown guild" }, 404))
+    const result = await restrictedService(async () => response({ message: "unknown guild" }, 404))
       .complete({
         state: flow.state,
         guildId: targetGuild,
         installerDiscordId: installer,
+        sessionId: installerSessionId,
         cookieStateHash: flow.stateHash,
       })
       .catch((error: unknown) => error);

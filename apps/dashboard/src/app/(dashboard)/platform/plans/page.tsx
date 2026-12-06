@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { listPlans } from "@guardian/database";
+import { listPlans, runWithPlatformScope } from "@guardian/database";
 import { FEATURES, FEATURE_KEYS } from "@guardian/permissions";
 import { Card } from "@/components/ui";
 import { requirePageSession } from "@/server/page";
@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 export default async function PlatformPlansPage() {
   const { session, services } = await requirePageSession("/platform/plans", { requireTenant: false });
   if (!session.isOwner) redirect("/servers");
-  const plans = await listPlans(services.database.db, { includeArchived: true });
+  const plans = await runWithPlatformScope(() => listPlans(services.database.db, { includeArchived: true }));
 
   return (
     <div className="space-y-6">

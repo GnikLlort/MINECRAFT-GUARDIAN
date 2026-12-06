@@ -1,5 +1,5 @@
 import { loadBotConfig, loadDotEnv } from "@guardian/config";
-import { createDatabase } from "@guardian/database";
+import { createDatabase, currentGuildId } from "@guardian/database";
 import { DiscordRestGateway } from "@guardian/discord";
 import { createHealthServer, createLogger, type HealthCheck } from "@guardian/shared";
 import { Events } from "discord.js";
@@ -33,7 +33,9 @@ async function main(): Promise<void> {
     token: config.discordToken,
     // The guild is resolved per call from the active tenant scope.
     guildId: () => {
-      throw new Error("Discord guild id must be resolved from a tenant context");
+      const guildId = currentGuildId();
+      if (!guildId) throw new Error("Discord guild id must be resolved from a tenant context");
+      return guildId;
     },
     logger,
   });

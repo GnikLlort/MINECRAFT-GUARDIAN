@@ -7,18 +7,12 @@ import {
   DISCORD_PERMISSION_BITS,
 } from "@guardian/config";
 import {
+  bootstrapTenant,
   completeTenantOnboarding,
   consumeOAuthState,
   createOAuthState,
-  ensureTenant,
-  getActiveSubscription,
-  getPlanByCode,
-  getTenantByGuildId,
-  getTenantMember,
+  getTenantById,
   recordInstallation,
-  startSubscription,
-  upsertTenantMember,
-  writeAuditLog,
   writeTenantAuditLog,
   type Database,
   type TenantRow,
@@ -36,7 +30,10 @@ export interface InstallResult {
 }
 
 export interface TenantInstallServiceOptions {
+  /** Tenant-data connection used for installation and tenant-owned writes. */
   db: Database;
+  /** Identity-only connection used for OAuth-state operations. */
+  authDb: Database;
   botToken: string;
   clientId: string;
   logger: Logger;
@@ -71,7 +68,7 @@ export class TenantInstallService {
       throw new UnauthorizedError("An authenticated Discord identity is required to install Guardian");
     }
     const state = randomBytes(32).toString("base64url");
-    await createOAuthState(this.options.db, {
+    await createOAuthState(this.options.authDb, {
       stateHash: hashToken(state),
       purpose: "bot_install",
       redirectPath: "/servers",
@@ -199,6 +196,8 @@ export class TenantInstallService {
     state: string;
     guildId: string;
     installerDiscordId: string;
+    /** Authenticated dashboard session that initiated this install. */
+    sessionId: string;
     cookieStateHash: string | null;
     ipAddress?: string | null;
     userAgent?: string | null;
@@ -209,7 +208,7 @@ export class TenantInstallService {
     if (!input.cookieStateHash || !constantTimeEquals(hashToken(input.state), input.cookieStateHash)) {
       throw new ForbiddenError("The install request did not start in this browser");
     }
-    const stateRow = await consumeOAuthState(this.options.db, hashToken(input.state));
+    const stateRow = await consumeOAuthState(this.options.authDb, hashToken(input.state));
     if (!stateRow || stateRow.purpose !== "bot_install" || !stateRow.discordUserId) {
       throw new UnauthorizedError("Invalid or expired install state");
     }
@@ -238,10 +237,12 @@ export class TenantInstallService {
         { expose: true, details: { reason: "bot_not_installed" } },
       );
     }
+    const ownerId = rawGuild.owner_id;
     if (
       rawGuild.id !== input.guildId ||
       typeof rawGuild.name !== "string" ||
-      !/^\d{17,20}$/.test(rawGuild.owner_id ?? "")
+      typeof ownerId !== "string" ||
+      !/^\d{17,20}$/.test(ownerId)
     ) {
       throw new AppError("EXTERNAL_SERVICE", "Discord returned invalid guild data", { expose: false });
     }
@@ -294,86 +295,35 @@ export class TenantInstallService {
         : null,
       permissions: permissionBits.toString(),
     };
-    const ownerId = rawGuild.owner_id;
     const missing = this.missingPermissions(guild.permissions);
 
-    const existing = await getTenantByGuildId(this.options.db, input.guildId);
-    const { tenant, created } = await ensureTenant(this.options.db, {
+    const bootstrap = await bootstrapTenant(this.options.db, {
       guildId: input.guildId,
       name: guild.name,
       iconUrl: guild.iconUrl,
       guildOwnerDiscordId: ownerId,
-      botInstalled: true,
-      createdBy: input.installerDiscordId,
-      status: existing?.status === "suspended" ? "suspended" : "active",
-    });
-    const updated = await recordInstallation(this.options.db, tenant.id, {
-      installed: true,
-      name: guild.name,
-      iconUrl: guild.iconUrl,
-      permissions: guild.permissions,
-    });
-    const finalTenant = updated ?? tenant;
-
-    if (ownerId) {
-      const ownerMembership = await getTenantMember(this.options.db, finalTenant.id, ownerId);
-      if (!ownerMembership) {
-        await upsertTenantMember(this.options.db, {
-          tenantId: finalTenant.id,
-          discordId: ownerId,
-          role: "TENANT_OWNER",
-          source: "discord_permission",
-          grantedBy: "discord",
-          reason: "Discord guild ownership verified during install",
-          verified: true,
-        });
-      }
-    }
-    // The bot-install callback does not authenticate the Discord account that
-    // approved the bot consent screen. Do not grant the initiating dashboard
-    // user tenant privileges merely because they completed this callback.
-    // The actual guild owner above is derived from the bot-authenticated guild.
-
-    // Every tenant starts on a plan; the plan is chosen by the database, never
-    // hardcoded in the install flow.
-    if (!(await getActiveSubscription(this.options.db, finalTenant.id))) {
-      const free = await getPlanByCode(this.options.db, "free");
-      if (free) {
-        await startSubscription(this.options.db, {
-          tenantId: finalTenant.id,
-          planId: free.id,
-          status: "active",
-          source: "default",
-          createdBy: input.installerDiscordId,
-        });
-      }
-    }
-
-    await writeTenantAuditLog(this.options.db, {
-      tenantId: finalTenant.id,
       actorId: input.installerDiscordId,
-      actorType: "discord_user",
-      action: created ? "tenant.created" : "tenant.bot_reinstalled",
-      targetType: "tenant",
-      targetId: finalTenant.id,
-      result: "success",
-      metadata: { guildId: finalTenant.guildId, missingPermissions: missing, alreadyInstalled: !created },
+      sessionId: input.sessionId,
+      botPermissions: guild.permissions,
       ipAddress: input.ipAddress ?? null,
       userAgent: input.userAgent ?? null,
     });
-    await writeAuditLog(this.options.db, {
-      actorId: input.installerDiscordId,
-      actorType: "discord_user",
-      action: "tenant.installed",
-      targetType: "tenant",
-      targetId: finalTenant.id,
-      result: "success",
-      metadata: { guildId: finalTenant.guildId, created, missingPermissions: missing },
-      ipAddress: input.ipAddress ?? null,
-      userAgent: input.userAgent ?? null,
-    }).catch((error: unknown) => this.options.logger.warn({ err: error }, "install audit failed"));
-
-    return { tenant: finalTenant, created, alreadyInstalled: !created, missingPermissions: missing };
+    const tenant = await getTenantById(this.options.authDb, bootstrap.tenantId);
+    if (!tenant) {
+      throw new AppError(
+        "INTERNAL",
+        "Tenant bootstrap completed but the identity catalog could not read it",
+        {
+          expose: false,
+        },
+      );
+    }
+    return {
+      tenant,
+      created: bootstrap.created,
+      alreadyInstalled: !bootstrap.created,
+      missingPermissions: missing,
+    };
   }
 
   /** Marks onboarding complete. Called by the wizard when every step is done. */

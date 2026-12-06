@@ -2,7 +2,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { SESSION_COOKIE_NAME, TENANT_COOKIE_NAME } from "@guardian/config";
 import type { Permission } from "@guardian/permissions";
-import { enterTenantScope } from "@guardian/database";
+import { runWithTenant } from "@guardian/database";
 import type { TenantSession } from "./auth.js";
 import { getServices, type Services } from "./context.js";
 
@@ -29,19 +29,30 @@ export async function requirePageSession(
     store.get(TENANT_COOKIE_NAME)?.value ?? null,
   );
   if ((options.requireTenant ?? true) && !session.tenant) redirect("/servers");
-  if (session.tenant) {
-    enterTenantScope({
-      tenantId: session.tenant.id,
-      guildId: session.tenant.guildId,
+  return { services, session };
+}
+
+/**
+ * Runs a Server Component's tenant-owned reads inside an explicit async scope.
+ * Next renders route segments independently, so ambient state set while loading
+ * the session is not a reliable boundary for the page's subsequent queries.
+ */
+export function withPageTenantScope<T>(session: TenantSession, fn: () => T): T {
+  const tenant = session.tenant;
+  if (!tenant) throw new Error("Tenant required");
+  return runWithTenant(
+    {
+      tenantId: tenant.id,
+      guildId: tenant.guildId,
       actor: {
         id: session.user.discordId,
         sessionId: session.session.id,
         type: "discord",
         purpose: "user",
       },
-    });
-  }
-  return { services, session };
+    },
+    fn,
+  );
 }
 
 /**

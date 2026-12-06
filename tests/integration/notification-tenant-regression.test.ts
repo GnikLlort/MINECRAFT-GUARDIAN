@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  createDatabase,
   currentGuildId,
   ensureTenant,
   runWithTenant,
@@ -26,6 +27,8 @@ const owner = "100000000000000001";
 const logger = createLogger({ service: "tenant-notifications-test", level: "fatal" });
 let testDb: TestDatabase;
 let db: Database;
+let botCatalogDb: Database;
+let closeBotCatalogDb: (() => Promise<void>) | undefined;
 let tenantB: string;
 let a: FakeDiscordGateway;
 let b: FakeDiscordGateway;
@@ -37,8 +40,19 @@ let clock: number;
 beforeAll(async () => {
   testDb = await createTestDatabase();
   db = testDb.handle.db;
+  const botUrl = new URL(testDb.url);
+  botUrl.username = "guardian_bot";
+  botUrl.password = "guardian_bot_test_only";
+  const restrictedBot = createDatabase({
+    connectionString: botUrl.toString(),
+    max: 2,
+    applicationName: "guardian-bot-catalog-test",
+  });
+  botCatalogDb = restrictedBot.db;
+  closeBotCatalogDb = () => restrictedBot.close();
 });
 afterAll(async () => {
+  await closeBotCatalogDb?.();
   await testDb.stop();
 });
 beforeEach(async () => {
@@ -222,6 +236,7 @@ describe("entitlements and runtime", () => {
   it("stops returning a cached bot runtime after suspension and resumes after reactivation", async () => {
     const runtime = new BotRuntime({
       db,
+      catalogDb: botCatalogDb,
       discord: gateway,
       logger,
       ownerDiscordId: owner,

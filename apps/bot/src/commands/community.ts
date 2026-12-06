@@ -37,7 +37,6 @@ export const ticketCommand: CommandDefinition = {
       description: "Open a support ticket",
       permission: null,
       feature: "tickets.support",
-      public: true,
       options: [
         text("type", "Type of ticket", {
           choices: [

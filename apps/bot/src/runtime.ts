@@ -1,14 +1,8 @@
 import {
-  ensureTenant,
-  getActiveSubscription,
-  getPlanByCode,
-  getTenantByGuildId,
-  getTenantMember,
-  recordInstallation,
+  bootstrapTenant,
+  discoverBotTenant,
+  recordBotRemoval,
   runWithTenant,
-  startSubscription,
-  upsertTenantMember,
-  writeTenantAuditLog,
   type Database,
   type TenantRow,
 } from "@guardian/database";
@@ -21,6 +15,8 @@ import type { PingResult } from "@guardian/minecraft";
 
 export interface BotRuntimeOptions {
   db: Database;
+  /** Optional direct bot-login connection for unscoped tenant catalog capabilities. */
+  catalogDb?: Database;
   discord: DiscordGateway;
   logger: Logger;
   ownerDiscordId: string;
@@ -32,7 +28,7 @@ export interface BotRuntimeOptions {
 }
 
 export interface TenantRuntime {
-  tenant: TenantRow;
+  tenant: Pick<TenantRow, "id" | "guildId" | "status">;
   ctx: BotContext;
   handlers: EventHandlers;
   router: CommandRouter;
@@ -57,7 +53,7 @@ export class BotRuntime {
 
   async contextFor(guildId: string): Promise<TenantRuntime | null> {
     const cached = this.contexts.get(guildId);
-    const tenant = await getTenantByGuildId(this.options.db, guildId);
+    const tenant = await discoverBotTenant(this.options.catalogDb ?? this.options.db, guildId);
     if (!tenant || tenant.status !== "active") {
       this.contexts.delete(guildId);
       return null;
@@ -111,84 +107,39 @@ export class BotRuntime {
     return true;
   }
 
-  /** Called on GuildCreate: registers the server and its owner. */
+  /** Called on GuildCreate. The database capability atomically bootstraps tenant ownership. */
   async provision(input: {
     guildId: string;
     name: string;
     iconUrl: string | null;
     ownerId: string | null;
     memberCount: number | null;
-  }): Promise<TenantRow> {
-    const { tenant } = await ensureTenant(this.options.db, {
+  }): Promise<Pick<TenantRow, "id" | "guildId" | "status">> {
+    if (!input.ownerId) throw new Error("Discord did not provide a guild owner for tenant bootstrap");
+    const { tenantId } = await bootstrapTenant(this.options.catalogDb ?? this.options.db, {
       guildId: input.guildId,
       name: input.name,
       iconUrl: input.iconUrl,
       guildOwnerDiscordId: input.ownerId,
-      botInstalled: true,
-      createdBy: "system:bot",
-      status: "active",
-    });
-    const updated =
-      (await recordInstallation(this.options.db, tenant.id, {
-        installed: true,
-        name: input.name,
-        iconUrl: input.iconUrl,
-      })) ?? tenant;
-
-    if (input.ownerId) {
-      const existing = await getTenantMember(this.options.db, updated.id, input.ownerId);
-      if (!existing) {
-        await upsertTenantMember(this.options.db, {
-          tenantId: updated.id,
-          discordId: input.ownerId,
-          role: "TENANT_OWNER",
-          source: "discord_permission",
-          grantedBy: "discord",
-          reason: "Discord guild ownership",
-          verified: true,
-        });
-      }
-    }
-    if (!(await getActiveSubscription(this.options.db, updated.id))) {
-      const free = await getPlanByCode(this.options.db, "free");
-      if (free) {
-        await startSubscription(this.options.db, {
-          tenantId: updated.id,
-          planId: free.id,
-          source: "default",
-          createdBy: "system:bot",
-        });
-      }
-    }
-    await writeTenantAuditLog(this.options.db, {
-      tenantId: updated.id,
       actorId: "system:bot",
-      actorType: "system",
-      action: "tenant.bot_joined",
-      targetType: "tenant",
-      targetId: updated.id,
-      result: "success",
-      metadata: { guildId: input.guildId, memberCount: input.memberCount },
+      sessionId: null,
+      botPermissions: null,
     });
     this.contexts.delete(input.guildId);
-    return updated;
+    const tenant = await discoverBotTenant(this.options.catalogDb ?? this.options.db, input.guildId);
+    if (!tenant || tenant.id !== tenantId) {
+      throw new Error("Bootstrapped tenant could not be resolved by the bot catalog capability");
+    }
+    this.options.logger.info(
+      { tenantId, guildId: input.guildId, memberCount: input.memberCount },
+      "tenant provisioned from Discord gateway event",
+    );
+    return tenant;
   }
 
-  /** Called on GuildDelete: the bot was removed or the guild was deleted. */
+  /** Called on GuildDelete: records removal without needing an active tenant assertion. */
   async recordRemoval(guildId: string): Promise<void> {
-    const tenant = await getTenantByGuildId(this.options.db, guildId);
-    if (!tenant) return;
-    await recordInstallation(this.options.db, tenant.id, { installed: false });
-    await writeTenantAuditLog(this.options.db, {
-      tenantId: tenant.id,
-      actorId: "system:bot",
-      actorType: "system",
-      action: "tenant.bot_removed",
-      targetType: "tenant",
-      targetId: tenant.id,
-      result: "success",
-      metadata: { guildId },
-    });
+    await recordBotRemoval(this.options.catalogDb ?? this.options.db, guildId);
     this.contexts.delete(guildId);
   }
 

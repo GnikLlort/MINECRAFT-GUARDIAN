@@ -119,6 +119,7 @@ export function createServices(options: ServicesOptions): Services {
   const entitlements = new EntitlementService(db);
   const install = new TenantInstallService({
     db,
+    authDb,
     botToken: config.discordToken,
     clientId: config.discordClientId,
     logger,

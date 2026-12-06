@@ -1,6 +1,7 @@
 import { and, asc, count, desc, eq, gt, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Database, DbExecutor } from "../client.js";
 import { auditLogs } from "../schema/admin.js";
+import { users } from "../schema/core.js";
 import {
   planEntitlements,
   plans,
@@ -30,6 +31,46 @@ export type TenantIntegrationKind = TenantIntegrationRow["kind"];
 /* -------------------------------------------------------------------------- */
 /* Tenants                                                                     */
 /* -------------------------------------------------------------------------- */
+
+export interface TenantBootstrapInput {
+  guildId: string;
+  name: string;
+  iconUrl: string | null;
+  guildOwnerDiscordId: string;
+  actorId: string;
+  sessionId: string | null;
+  botPermissions: string | null;
+  ipAddress?: string | null;
+  userAgent?: string | null;
+}
+
+/** Narrow first-tenant capability; the database validates caller role and session. */
+export async function bootstrapTenant(
+  db: Database,
+  input: TenantBootstrapInput,
+): Promise<{ tenantId: string; created: boolean }> {
+  const result = await db.execute(sql`
+    SELECT * FROM guardian_private.bootstrap_tenant(
+      ${input.guildId}, ${input.name}, ${input.iconUrl}, ${input.guildOwnerDiscordId},
+      ${input.actorId}, ${input.sessionId}::uuid, ${input.botPermissions},
+      ${input.ipAddress ?? null}, ${input.userAgent ?? null}
+    )
+  `);
+  const rows =
+    (result as unknown as { rows?: { bootstrapped_tenant_id: string; created: boolean }[] }).rows ?? [];
+  const row = rows[0];
+  if (!row) throw new Error("tenant bootstrap returned no result");
+  invalidateTenantScopeCache();
+  invalidateSingleTenantCache();
+  return { tenantId: row.bootstrapped_tenant_id, created: row.created };
+}
+
+/** Records guild removal through a bot-only database capability. */
+export async function recordBotRemoval(db: Database, guildId: string): Promise<string | null> {
+  const result = await db.execute(sql`SELECT guardian_private.record_bot_removal(${guildId}) AS tenant_id`);
+  const rows = (result as unknown as { rows?: { tenant_id: string | null }[] }).rows ?? [];
+  return rows[0]?.tenant_id ?? null;
+}
 
 export interface CreateTenantInput {
   guildId: string;
@@ -130,15 +171,40 @@ export async function listTenants(
   return { items, total: total[0]?.value ?? 0 };
 }
 
-/** Id and guild id of every active tenant; used by the worker to fan out. */
+/** Minimal tenant catalog granted to guardian_worker for scheduled fan-out. */
 export async function listActiveTenants(
   db: Database,
 ): Promise<{ id: string; guildId: string; name: string | null }[]> {
-  return db
-    .select({ id: tenants.id, guildId: tenants.guildId, name: tenants.name })
-    .from(tenants)
-    .where(and(eq(tenants.status, "active"), isNull(tenants.deletedAt)))
-    .orderBy(asc(tenants.createdAt));
+  const result = await db.execute(sql`SELECT * FROM guardian_private.list_active_worker_tenants()`);
+  const rows =
+    (result as unknown as { rows?: { id: string; guild_id: string; name: string | null }[] }).rows ?? [];
+  return rows.map((row) => ({ id: row.id, guildId: row.guild_id, name: row.name }));
+}
+
+/** Resolves a single active tenant for worker queue validation. */
+export async function getActiveWorkerTenant(
+  db: Database,
+  tenantId: string,
+): Promise<Pick<TenantRow, "id" | "guildId" | "name"> | null> {
+  const result = await db.execute(
+    sql`SELECT * FROM guardian_private.get_active_worker_tenant(${tenantId}::uuid)`,
+  );
+  const rows =
+    (result as unknown as { rows?: { id: string; guild_id: string; name: string | null }[] }).rows ?? [];
+  const row = rows[0];
+  return row ? { id: row.id, guildId: row.guild_id, name: row.name } : null;
+}
+
+/** Minimal Discord-guild lookup granted only to guardian_bot. */
+export async function discoverBotTenant(
+  db: Database,
+  guildId: string,
+): Promise<Pick<TenantRow, "id" | "guildId" | "status"> | null> {
+  const result = await db.execute(sql`SELECT * FROM guardian_private.discover_bot_tenant(${guildId})`);
+  const rows =
+    (result as unknown as { rows?: { id: string; guild_id: string; status: TenantStatus }[] }).rows ?? [];
+  const row = rows[0];
+  return row ? { id: row.id, guildId: row.guild_id, status: row.status } : null;
 }
 
 let singleTenantCache: { value: boolean; expiresAt: number } | null = null;
@@ -274,6 +340,65 @@ export async function listTenantMembers(db: DbExecutor, tenantId: string): Promi
     .from(tenantMembers)
     .where(and(eq(tenantMembers.tenantId, tenantId), isNull(tenantMembers.revokedAt)))
     .orderBy(asc(tenantMembers.role), asc(tenantMembers.discordId));
+}
+
+export interface TenantMemberProfileRow extends TenantMemberRow {
+  username: string | null;
+  globalName: string | null;
+  avatarUrl: string | null;
+  lastLoginAt: Date | null;
+}
+
+/** Lists identity profiles only for members of the explicitly selected tenant. */
+export async function listTenantMembersWithProfiles(
+  tenantDb: DbExecutor,
+  authDb: DbExecutor,
+  tenantId: string,
+  filters: { search?: string; page?: number; pageSize?: number } = {},
+): Promise<{ items: TenantMemberProfileRow[]; total: number }> {
+  // Fetch membership through the tenant-data connection so PostgreSQL RLS
+  // remains the boundary. Only then read identity profiles for those IDs.
+  const members = await listTenantMembers(tenantDb, tenantId);
+  if (members.length === 0) return { items: [], total: 0 };
+  const profileRows = await authDb
+    .select({
+      discordId: users.discordId,
+      username: users.username,
+      globalName: users.globalName,
+      avatarUrl: users.avatarUrl,
+      lastLoginAt: users.lastLoginAt,
+    })
+    .from(users)
+    .where(
+      inArray(
+        users.discordId,
+        members.map((member) => member.discordId),
+      ),
+    );
+  const profiles = new Map(profileRows.map((profile) => [profile.discordId, profile]));
+  const search = filters.search?.toLocaleLowerCase();
+  const matching = members
+    .map((member) => {
+      const profile = profiles.get(member.discordId);
+      return {
+        ...member,
+        username: profile?.username ?? null,
+        globalName: profile?.globalName ?? null,
+        avatarUrl: profile?.avatarUrl ?? null,
+        lastLoginAt: profile?.lastLoginAt ?? null,
+      };
+    })
+    .filter(
+      (member) =>
+        !search ||
+        member.discordId.toLocaleLowerCase().includes(search) ||
+        member.username?.toLocaleLowerCase().includes(search) ||
+        member.globalName?.toLocaleLowerCase().includes(search),
+    );
+  const page = Math.max(1, filters.page ?? 1);
+  const pageSize = Math.min(100, Math.max(1, filters.pageSize ?? 25));
+  const start = (page - 1) * pageSize;
+  return { items: matching.slice(start, start + pageSize), total: matching.length };
 }
 
 /** Every live membership of one Discord account, across the tenants it can use. */

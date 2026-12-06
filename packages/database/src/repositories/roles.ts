@@ -1,4 +1,4 @@
-import { and, count, desc, eq, isNull, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNull, type SQL } from "drizzle-orm";
 import { currentTenantId } from "../tenant-scope.js";
 import type { Database, DbExecutor } from "../client.js";
 import { applicationRoles, permissionAssignments, users } from "../schema/core.js";
@@ -109,9 +109,7 @@ export async function getPermissionOverrides(
     .from(permissionAssignments)
     .where(
       and(
-        resolved
-          ? eq(permissionAssignments.tenantId, resolved)
-          : isNull(permissionAssignments.tenantId),
+        resolved ? eq(permissionAssignments.tenantId, resolved) : isNull(permissionAssignments.tenantId),
         eq(permissionAssignments.discordId, discordId),
         isNull(permissionAssignments.revokedAt),
       ),
@@ -136,9 +134,7 @@ export async function setPermissionOverride(
     .set({ revokedAt: new Date(), revokedBy: input.assignedBy })
     .where(
       and(
-        tenantId
-          ? eq(permissionAssignments.tenantId, tenantId)
-          : isNull(permissionAssignments.tenantId),
+        tenantId ? eq(permissionAssignments.tenantId, tenantId) : isNull(permissionAssignments.tenantId),
         eq(permissionAssignments.discordId, input.discordId),
         eq(permissionAssignments.permission, input.permission),
         isNull(permissionAssignments.revokedAt),
@@ -168,9 +164,7 @@ export async function revokePermissionOverride(
     .set({ revokedAt: new Date(), revokedBy })
     .where(
       and(
-        resolved
-          ? eq(permissionAssignments.tenantId, resolved)
-          : isNull(permissionAssignments.tenantId),
+        resolved ? eq(permissionAssignments.tenantId, resolved) : isNull(permissionAssignments.tenantId),
         eq(permissionAssignments.discordId, discordId),
         eq(permissionAssignments.permission, permission),
         isNull(permissionAssignments.revokedAt),
@@ -189,34 +183,42 @@ export interface AdministratorRow {
   lastLoginAt: Date | null;
 }
 
-/** Every account that holds at least one application role. */
-export async function listAdministrators(db: DbExecutor): Promise<AdministratorRow[]> {
-  const rows = await db
+/** Every account with an active application role in one tenant. */
+export async function listTenantAdministratorsWithProfiles(
+  tenantDb: DbExecutor,
+  authDb: DbExecutor,
+  tenantId: string,
+): Promise<AdministratorRow[]> {
+  const assignments = await tenantDb
+    .select({ discordId: applicationRoles.discordId, role: applicationRoles.role })
+    .from(applicationRoles)
+    .where(and(eq(applicationRoles.tenantId, tenantId), isNull(applicationRoles.revokedAt)));
+  if (assignments.length === 0) return [];
+  const profiles = await authDb
     .select({
-      discordId: applicationRoles.discordId,
-      role: applicationRoles.role,
+      discordId: users.discordId,
       username: users.username,
       globalName: users.globalName,
       avatarUrl: users.avatarUrl,
       lastLoginAt: users.lastLoginAt,
     })
-    .from(applicationRoles)
-    .leftJoin(users, eq(users.discordId, applicationRoles.discordId))
-    .where(and(tenantCondition(undefined), isNull(applicationRoles.revokedAt)));
-
+    .from(users)
+    .where(inArray(users.discordId, [...new Set(assignments.map((row) => row.discordId))]));
   const byDiscordId = new Map<string, AdministratorRow>();
-  for (const row of rows) {
-    const existing = byDiscordId.get(row.discordId);
+  const profileById = new Map(profiles.map((profile) => [profile.discordId, profile]));
+  for (const assignment of assignments) {
+    const profile = profileById.get(assignment.discordId);
+    const existing = byDiscordId.get(assignment.discordId);
     if (existing) {
-      existing.roles.push(row.role);
+      existing.roles.push(assignment.role);
     } else {
-      byDiscordId.set(row.discordId, {
-        discordId: row.discordId,
-        username: row.username,
-        globalName: row.globalName,
-        avatarUrl: row.avatarUrl,
-        roles: [row.role],
-        lastLoginAt: row.lastLoginAt,
+      byDiscordId.set(assignment.discordId, {
+        discordId: assignment.discordId,
+        username: profile?.username ?? null,
+        globalName: profile?.globalName ?? null,
+        avatarUrl: profile?.avatarUrl ?? null,
+        roles: [assignment.role],
+        lastLoginAt: profile?.lastLoginAt ?? null,
       });
     }
   }
@@ -249,11 +251,7 @@ export async function listDiscordIdsWithRole(db: DbExecutor, role: AppRole): Pro
     .select({ discordId: applicationRoles.discordId })
     .from(applicationRoles)
     .where(
-      and(
-        tenantCondition(undefined),
-        eq(applicationRoles.role, role),
-        isNull(applicationRoles.revokedAt),
-      ),
+      and(tenantCondition(undefined), eq(applicationRoles.role, role), isNull(applicationRoles.revokedAt)),
     );
   return rows.map((row) => row.discordId);
 }
