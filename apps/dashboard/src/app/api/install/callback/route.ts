@@ -41,6 +41,7 @@ export async function GET(request: Request): Promise<Response> {
         state,
         guildId,
         installerDiscordId: guarded.user.discordId,
+        sessionId: guarded.session.id,
         cookieStateHash,
         ipAddress: request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? null,
         userAgent: request.headers.get("user-agent"),

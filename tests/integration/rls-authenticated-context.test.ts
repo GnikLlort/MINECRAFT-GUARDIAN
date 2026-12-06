@@ -3,9 +3,15 @@ import { sql } from "drizzle-orm";
 import { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  bootstrapTenant,
   createDatabase,
+  discoverBotTenant,
+  findOAuthState,
+  getActiveWorkerTenant,
+  listActiveTenants,
   pruneExpiredOAuthStates,
   pruneExpiredSessions,
+  recordBotRemoval,
   runWithPlatformScope,
   runWithTenant,
   tickets,
@@ -13,7 +19,8 @@ import {
 } from "@guardian/database";
 import { AuthorizationService } from "@guardian/permissions";
 import { createLogger } from "@guardian/shared";
-import { AuthService } from "../../apps/dashboard/src/server/auth.js";
+import { AuthService, hashToken } from "../../apps/dashboard/src/server/auth.js";
+import { TenantInstallService } from "../../apps/dashboard/src/server/install.js";
 import type { DiscordOAuthClient } from "@guardian/discord";
 import {
   createTestDatabase,
@@ -26,9 +33,15 @@ import {
 const CONTEXT_KEY = Buffer.from("integration-test-tenant-context-key-is-32-bytes-minimum");
 const APP_PASSWORD = "guardian_app_test_only";
 const AUTH_PASSWORD = "guardian_auth_test_only";
+const BOT_PASSWORD = "guardian_bot_test_only";
+const WORKER_PASSWORD = "guardian_worker_test_only";
 const TENANT_B_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const TENANT_B_GUILD = "10000000000000002";
 const TENANT_B_OWNER = "100000000000000002";
+const SUSPENDED_TENANT_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const SUSPENDED_GUILD = "10000000000000003";
+const DELETED_TENANT_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const DELETED_GUILD = "10000000000000004";
 
 function urlForRole(databaseUrl: string, role: string, password: string): string {
   const url = new URL(databaseUrl);
@@ -49,6 +62,8 @@ describe("authenticated PostgreSQL tenant context using direct restricted logins
   let authUrl: string;
   let authRuntime: DatabaseHandle;
   let runtime: ReturnType<typeof createDatabase>;
+  let botRuntime: ReturnType<typeof createDatabase>;
+  let workerRuntime: ReturnType<typeof createDatabase>;
   let actorSessions = new Map<string, string>();
   let revokedSessionId: string;
 
@@ -56,6 +71,8 @@ describe("authenticated PostgreSQL tenant context using direct restricted logins
     db = await createTestDatabase();
     appUrl = urlForRole(db.url, "guardian_app", APP_PASSWORD);
     authUrl = urlForRole(db.url, "guardian_auth", AUTH_PASSWORD);
+    const botUrl = urlForRole(db.url, "guardian_bot", BOT_PASSWORD);
+    const workerUrl = urlForRole(db.url, "guardian_worker", WORKER_PASSWORD);
     await db.handle.pool.query(
       `INSERT INTO tenants (id, guild_id, name, status, bot_installed)
        VALUES ($1, $2, 'Tenant B', 'active', true)`,
@@ -65,6 +82,12 @@ describe("authenticated PostgreSQL tenant context using direct restricted logins
       `INSERT INTO tenant_members (tenant_id, discord_id, role, verified_at, last_verified_at)
        VALUES ($1, $2, 'TENANT_OWNER', now(), now())`,
       [TENANT_B_ID, TENANT_B_OWNER],
+    );
+    await db.handle.pool.query(
+      `INSERT INTO tenants (id, guild_id, name, status, bot_installed, deleted_at)
+       VALUES ($1, $2, 'Suspended tenant', 'suspended', true, NULL),
+              ($3, $4, 'Deleted tenant', 'deleted', false, now())`,
+      [SUSPENDED_TENANT_ID, SUSPENDED_GUILD, DELETED_TENANT_ID, DELETED_GUILD],
     );
     const scopedActors: Array<[string, string]> = [
       [TEST_OWNER_DISCORD_ID, TEST_TENANT_ID],
@@ -111,11 +134,29 @@ describe("authenticated PostgreSQL tenant context using direct restricted logins
       tenantContextRole: "guardian_app",
       tenantContextKeyId: "current",
     });
+    botRuntime = createDatabase({
+      connectionString: botUrl,
+      max: 2,
+      applicationName: "guardian-hostile-test-bot",
+      tenantContextSecret: CONTEXT_KEY,
+      tenantContextRole: "guardian_bot",
+      tenantContextKeyId: "current",
+    });
+    workerRuntime = createDatabase({
+      connectionString: workerUrl,
+      max: 2,
+      applicationName: "guardian-hostile-test-worker",
+      tenantContextSecret: CONTEXT_KEY,
+      tenantContextRole: "guardian_worker",
+      tenantContextKeyId: "current",
+    });
   });
 
   afterAll(async () => {
     await authRuntime?.close();
     await runtime?.close();
+    await botRuntime?.close();
+    await workerRuntime?.close();
     await db?.stop();
   });
 
@@ -151,6 +192,106 @@ describe("authenticated PostgreSQL tenant context using direct restricted logins
     } finally {
       await client.end();
     }
+  });
+
+  it("discovers only minimal guild and active-tenant metadata through restricted runtime capabilities", async () => {
+    expect(await discoverBotTenant(botRuntime.db, TEST_TENANT_GUILD_ID)).toMatchObject({
+      id: TEST_TENANT_ID,
+      status: "active",
+    });
+    expect(await discoverBotTenant(botRuntime.db, SUSPENDED_GUILD)).toMatchObject({
+      id: SUSPENDED_TENANT_ID,
+      status: "suspended",
+    });
+    expect(await discoverBotTenant(botRuntime.db, DELETED_GUILD)).toBeNull();
+    await expect(discoverBotTenant(botRuntime.db, "not-a-guild-id")).rejects.toThrow();
+
+    const active = await listActiveTenants(workerRuntime.db);
+    expect(active.map((tenant) => tenant.id).sort()).toEqual([TEST_TENANT_ID, TENANT_B_ID].sort());
+    expect(
+      active.every((tenant) => tenant.name !== "Suspended tenant" && tenant.name !== "Deleted tenant"),
+    ).toBe(true);
+    await expect(getActiveWorkerTenant(workerRuntime.db, TEST_TENANT_ID)).resolves.toMatchObject({
+      id: TEST_TENANT_ID,
+      guildId: TEST_TENANT_GUILD_ID,
+    });
+    await expect(getActiveWorkerTenant(workerRuntime.db, SUSPENDED_TENANT_ID)).resolves.toBeNull();
+    await expect(getActiveWorkerTenant(workerRuntime.db, DELETED_TENANT_ID)).resolves.toBeNull();
+
+    await expect(
+      runWithTenant(
+        {
+          tenantId: TEST_TENANT_ID,
+          guildId: TEST_TENANT_GUILD_ID,
+          actor: { id: "service:worker", type: "service", purpose: "worker" },
+        },
+        async () => {
+          const visible = await workerRuntime.db.select().from(tickets);
+          expect(visible.map((ticket) => ticket.subject)).toEqual(["Tenant A confidential"]);
+        },
+      ),
+    ).resolves.toBeUndefined();
+    await expect(
+      runWithTenant(
+        {
+          tenantId: TENANT_B_ID,
+          guildId: TENANT_B_GUILD,
+          actor: { id: "service:worker", type: "service", purpose: "worker" },
+        },
+        async () => {
+          const visible = await workerRuntime.db.select().from(tickets);
+          expect(visible.map((ticket) => ticket.subject)).toEqual(["Tenant B confidential"]);
+        },
+      ),
+    ).resolves.toBeUndefined();
+
+    const appClient = new Client({ connectionString: appUrl });
+    await appClient.connect();
+    try {
+      await expect(
+        appClient.query("SELECT * FROM guardian_private.discover_bot_tenant($1)", [TEST_TENANT_GUILD_ID]),
+      ).rejects.toThrow(/requires guardian_bot/);
+    } finally {
+      await appClient.end();
+    }
+  });
+
+  it("bootstraps and records removal only through bot and session-authorized capabilities", async () => {
+    const guildId = "10000000000000005";
+    const ownerId = "100000000000000006";
+    const bootstrapped = await bootstrapTenant(botRuntime.db, {
+      guildId,
+      name: "Gateway provisioned guild",
+      iconUrl: null,
+      guildOwnerDiscordId: ownerId,
+      actorId: "system:bot",
+      sessionId: null,
+      botPermissions: null,
+    });
+    expect(bootstrapped.created).toBe(true);
+    expect(await discoverBotTenant(botRuntime.db, guildId)).toMatchObject({
+      id: bootstrapped.tenantId,
+      guildId,
+      status: "active",
+    });
+    expect(await recordBotRemoval(botRuntime.db, guildId)).toBe(bootstrapped.tenantId);
+    const stored = await db.handle.pool.query<{ bot_installed: boolean }>(
+      "SELECT bot_installed FROM tenants WHERE id = $1",
+      [bootstrapped.tenantId],
+    );
+    expect(stored.rows[0]?.bot_installed).toBe(false);
+
+    await expect(
+      bootstrapTenant(runtime.db, {
+        guildId: "10000000000000007",
+        name: "Forged install",
+        iconUrl: null,
+        guildOwnerDiscordId: ownerId,
+        actorId: "system:bot",
+        sessionId: null,
+        botPermissions: null,
+      }),
+    ).rejects.toThrow();
   });
 
   it("denies runtime logins direct access to globally scoped identity records", async () => {
@@ -341,6 +482,46 @@ describe("authenticated PostgreSQL tenant context using direct restricted logins
     const authenticated = await auth.authenticate(login.sessionToken);
     expect(authenticated?.session.id).toBe(login.session.session.id);
     expect(authenticated?.user.discordId).toBe(discordId);
+  });
+
+  it("runs Discord installation OAuth state writes only through guardian_auth", async () => {
+    const install = new TenantInstallService({
+      db: runtime.db,
+      authDb: authRuntime.db,
+      botToken: "test-bot-token",
+      clientId: "900000000000000003",
+      appUrl: "https://guardian.example.test",
+      logger: createLogger({ service: "guardian-install-role-test", level: "fatal" }),
+      fetchImpl: async () => {
+        throw new Error("Discord failure after state consumption");
+      },
+    });
+    const started = await install.begin({ discordUserId: TEST_OWNER_DISCORD_ID });
+    expect(await findOAuthState(authRuntime.db, hashToken(started.state))).toMatchObject({
+      purpose: "bot_install",
+      discordUserId: TEST_OWNER_DISCORD_ID,
+    });
+
+    await expect(
+      install.complete({
+        state: started.state,
+        guildId: "900000000000000099",
+        installerDiscordId: TEST_OWNER_DISCORD_ID,
+        sessionId: actorSessions.get(TEST_OWNER_DISCORD_ID)!,
+        cookieStateHash: started.stateHash,
+      }),
+    ).rejects.toThrow(/Discord is unreachable/);
+    expect(await findOAuthState(authRuntime.db, hashToken(started.state))).toBeNull();
+
+    const appClient = new Client({ connectionString: appUrl });
+    await appClient.connect();
+    try {
+      await expect(appClient.query("SELECT state_hash FROM oauth_states LIMIT 1")).rejects.toThrow(
+        /permission denied/,
+      );
+    } finally {
+      await appClient.end();
+    }
   });
 
   it("rejects arbitrary tenant/platform GUCs for a direct guardian_app login", async () => {

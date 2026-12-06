@@ -16,7 +16,7 @@ import {
   listDueServers,
   listDueTemporaryRoles,
   getServerTenantScope,
-  getTenantById,
+  getActiveWorkerTenant,
   requireTenantId,
   listExpiredQuarantines,
   pruneExpiredOAuthStates,
@@ -49,6 +49,7 @@ import {
 
 const DAY_MS = 86_400_000;
 const SYSTEM_ACTOR = "system:worker";
+const WORKER_CONTEXT_ACTOR = "service:worker";
 
 export interface EnqueueOptions {
   singletonKey?: string;
@@ -57,6 +58,8 @@ export interface EnqueueOptions {
 
 export interface JobDependencies {
   db: Database;
+  /** Optional separate login for unscoped worker catalog capabilities; production normally uses db for both. */
+  catalogDb?: Database;
   pool: Pool;
   discord: DiscordGateway;
   logger: Logger;
@@ -90,7 +93,7 @@ async function forEachTenant(
   deps: JobDependencies,
   fn: (tenant: { id: string; guildId: string }) => Promise<void>,
 ): Promise<{ tenants: number; failed: number }> {
-  const tenants = await listActiveTenants(deps.db);
+  const tenants = await listActiveTenants(deps.catalogDb ?? deps.db);
   let failed = 0;
   for (const tenant of tenants) {
     try {
@@ -98,7 +101,7 @@ async function forEachTenant(
         {
           tenantId: tenant.id,
           guildId: tenant.guildId,
-          actor: { id: SYSTEM_ACTOR, type: "service", purpose: "worker" },
+          actor: { id: WORKER_CONTEXT_ACTOR, type: "service", purpose: "worker" },
         },
         () => fn(tenant),
       );
@@ -175,9 +178,9 @@ export async function runMinecraftCheck(
   const scope =
     payload.tenantId && payload.guildId
       ? { tenantId: payload.tenantId, guildId: payload.guildId }
-      : await getServerTenantScope(deps.db, payload.serverId);
+      : await getServerTenantScope(deps.catalogDb ?? deps.db, payload.serverId);
   if (!scope) return { serverId: payload.serverId, skipped: true };
-  const tenant = await getTenantById(deps.db, scope.tenantId);
+  const tenant = await getActiveWorkerTenant(deps.catalogDb ?? deps.db, scope.tenantId);
   if (
     !tenant ||
     tenant.guildId !== scope.guildId ||
@@ -186,7 +189,7 @@ export async function runMinecraftCheck(
     return { serverId: payload.serverId, skipped: true };
   }
   return runWithTenant(
-    { ...scope, actor: { id: SYSTEM_ACTOR, type: "service", purpose: "worker" } },
+    { ...scope, actor: { id: WORKER_CONTEXT_ACTOR, type: "service", purpose: "worker" } },
     async () => {
       const outcome = await deps.monitor.checkServer(payload.serverId);
       if (!outcome) return { serverId: payload.serverId, skipped: true };

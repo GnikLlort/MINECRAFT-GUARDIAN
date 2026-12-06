@@ -82,7 +82,7 @@ describe("database migrations", () => {
     const result = await db.handle.pool.query<{ count: string }>(
       "SELECT count(*)::text AS count FROM drizzle.__drizzle_migrations",
     );
-    expect(Number(result.rows[0]?.count)).toBe(9);
+    expect(Number(result.rows[0]?.count)).toBe(11);
   });
 
   it("uses UUID primary keys and text snowflakes", async () => {

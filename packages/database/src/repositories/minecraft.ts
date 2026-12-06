@@ -82,18 +82,17 @@ export async function createServer(db: DbExecutor, input: CreateServerInput): Pr
   return row;
 }
 
-/** Tenant and guild that own a server, without requiring an active scope. */
+/** Resolves legacy worker queue payloads through a minimal worker-only capability. */
 export async function getServerTenantScope(
   db: DbExecutor,
   serverId: string,
 ): Promise<{ tenantId: string; guildId: string } | null> {
-  const rows = await db
-    .select({ tenantId: minecraftServers.tenantId, guildId: tenants.guildId })
-    .from(minecraftServers)
-    .innerJoin(tenants, eq(tenants.id, minecraftServers.tenantId))
-    .where(eq(minecraftServers.id, serverId))
-    .limit(1);
-  return rows[0] ?? null;
+  const result = await db.execute(
+    sql`SELECT * FROM guardian_private.resolve_worker_server_scope(${serverId}::uuid)`,
+  );
+  const rows = (result as unknown as { rows?: { tenant_id: string; guild_id: string }[] }).rows ?? [];
+  const row = rows[0];
+  return row ? { tenantId: row.tenant_id, guildId: row.guild_id } : null;
 }
 
 export async function getServerById(db: Database, id: string): Promise<MinecraftServerRow | null> {
@@ -107,7 +106,10 @@ export async function getServerById(db: Database, id: string): Promise<Minecraft
 
 export async function listServers(
   db: Database,
-  filters: { enabledOnly?: boolean; includeDeleted?: boolean; page: number; pageSize: number } = { page: 1, pageSize: 50 },
+  filters: { enabledOnly?: boolean; includeDeleted?: boolean; page: number; pageSize: number } = {
+    page: 1,
+    pageSize: 50,
+  },
 ): Promise<{ items: MinecraftServerRow[]; total: number }> {
   const tenantId = await requireTenantId(db);
   const conditions: SQL[] = [eq(minecraftServers.tenantId, tenantId)];
@@ -289,7 +291,9 @@ export async function summariseChecks(db: Database, serverId: string, since?: Da
     .select({
       totalChecks: count(),
       successfulChecks: sql<number>`count(*) filter (where ${serverChecks.online})::int`,
-      avgLatencyMs: sql<number | null>`round(avg(${serverChecks.latencyMs}) filter (where ${serverChecks.online}))::int`,
+      avgLatencyMs: sql<
+        number | null
+      >`round(avg(${serverChecks.latencyMs}) filter (where ${serverChecks.online}))::int`,
       minLatencyMs: sql<number | null>`min(${serverChecks.latencyMs}) filter (where ${serverChecks.online})`,
       maxLatencyMs: sql<number | null>`max(${serverChecks.latencyMs}) filter (where ${serverChecks.online})`,
       maxPlayers: sql<number | null>`max(${serverChecks.playersOnline})`,
@@ -313,7 +317,10 @@ export async function summariseChecks(db: Database, serverId: string, since?: Da
 /** Delete only the active tenant’s checks. */
 export async function deleteChecksOlderThan(db: Database, cutoff: Date): Promise<number> {
   const tenantId = await requireTenantId(db);
-  const rows = await db.delete(serverChecks).where(and(eq(serverChecks.tenantId, tenantId), lte(serverChecks.checkedAt, cutoff))).returning({ id: serverChecks.id });
+  const rows = await db
+    .delete(serverChecks)
+    .where(and(eq(serverChecks.tenantId, tenantId), lte(serverChecks.checkedAt, cutoff)))
+    .returning({ id: serverChecks.id });
   return rows.length;
 }
 
@@ -384,7 +391,14 @@ export async function updateIncident(
 
 export async function listIncidents(
   db: Database,
-  filters: { serverId?: string; status?: ServerIncidentRow["status"]; from?: Date; to?: Date; page: number; pageSize: number },
+  filters: {
+    serverId?: string;
+    status?: ServerIncidentRow["status"];
+    from?: Date;
+    to?: Date;
+    page: number;
+    pageSize: number;
+  },
 ): Promise<{ items: ServerIncidentRow[]; total: number }> {
   const tenantId = await requireTenantId(db);
   const conditions: SQL[] = [eq(serverIncidents.tenantId, tenantId)];
@@ -421,10 +435,20 @@ export async function countOpenIncidents(db: Database): Promise<number> {
 
 export async function createMaintenanceWindow(
   db: DbExecutor,
-  input: { serverId: string; title: string; startsAt: Date; endsAt: Date; suppressNotifications: boolean; createdBy: string },
+  input: {
+    serverId: string;
+    title: string;
+    startsAt: Date;
+    endsAt: Date;
+    suppressNotifications: boolean;
+    createdBy: string;
+  },
 ): Promise<MaintenanceWindowRow> {
   const tenantId = await requireTenantId(db);
-  const rows = await db.insert(maintenanceWindows).values({ ...input, tenantId }).returning();
+  const rows = await db
+    .insert(maintenanceWindows)
+    .values({ ...input, tenantId })
+    .returning();
   const row = rows[0];
   if (!row) throw new Error("createMaintenanceWindow returned no row");
   return row;
@@ -475,7 +499,10 @@ export async function listMaintenanceWindows(
  * Windows whose "started" or "ended" notice has not been queued yet. Only
  * windows of enabled, non-deleted servers are returned.
  */
-export async function listMaintenanceWindowsDue(db: Database, now = new Date()): Promise<MaintenanceWindowRow[]> {
+export async function listMaintenanceWindowsDue(
+  db: Database,
+  now = new Date(),
+): Promise<MaintenanceWindowRow[]> {
   return db
     .select({ window: maintenanceWindows })
     .from(maintenanceWindows)
@@ -575,7 +602,13 @@ export async function upsertUptimeAggregate(
 
 export async function listUptimeAggregates(
   db: Database,
-  filters: { serverId: string; granularity: UptimeAggregateRow["granularity"]; from?: Date; to?: Date; limit?: number },
+  filters: {
+    serverId: string;
+    granularity: UptimeAggregateRow["granularity"];
+    from?: Date;
+    to?: Date;
+    limit?: number;
+  },
 ): Promise<UptimeAggregateRow[]> {
   const tenantId = await requireTenantId(db);
   const conditions: SQL[] = [

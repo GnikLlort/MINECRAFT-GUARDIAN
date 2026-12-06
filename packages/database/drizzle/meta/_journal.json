@@ -64,6 +64,20 @@
       "when": 1796472002000,
       "tag": "0008_authenticated_tenant_context",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796472003000,
+      "tag": "0009_restricted_tenant_discovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796472004000,
+      "tag": "0010_authorized_tenant_bootstrap",
+      "breakpoints": true
     }
   ]
 }
