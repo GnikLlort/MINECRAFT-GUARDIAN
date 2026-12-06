@@ -92,7 +92,8 @@ describe("command definitions", () => {
 
   it("only references permissions that exist", () => {
     for (const { command, leaf } of leaves()) {
-      if (leaf.permission !== null) expect(isPermission(leaf.permission), `${command} ${String(leaf.name)}`).toBe(true);
+      if (leaf.permission !== null)
+        expect(isPermission(leaf.permission), `${command} ${String(leaf.name)}`).toBe(true);
     }
   });
 
@@ -123,7 +124,9 @@ describe("toDiscordPayloads", () => {
   const payloads = toDiscordPayloads(COMMAND_DEFINITIONS);
 
   it("produces guild-only chat input commands", () => {
-    expect(payloads.map((payload) => payload.name)).toEqual(COMMAND_DEFINITIONS.map((definition) => definition.name));
+    expect(payloads.map((payload) => payload.name)).toEqual(
+      COMMAND_DEFINITIONS.map((definition) => definition.name),
+    );
     for (const payload of payloads) {
       expect(payload.type).toBeUndefined();
       expect(payload.contexts).toEqual([InteractionContextType.Guild]);
@@ -149,7 +152,9 @@ describe("toDiscordPayloads", () => {
       { name: "severe", value: "severe" },
     ]);
     const points = options?.find((option) => option.name === "points");
-    expect(points && "min_value" in points ? [points.min_value, points.max_value] : undefined).toEqual([1, 10]);
+    expect(points && "min_value" in points ? [points.min_value, points.max_value] : undefined).toEqual([
+      1, 10,
+    ]);
   });
 
   it("puts a plain command's options at the top level", () => {
@@ -169,7 +174,9 @@ describe("toDiscordPayloads", () => {
               description: "Broken",
               permission: null,
               public: false,
-              options: [{ name: "mode", description: "Mode", type: "string", choices: [{ name: "one", value: 1 }] }],
+              options: [
+                { name: "mode", description: "Mode", type: "string", choices: [{ name: "one", value: 1 }] },
+              ],
               parse: () => ({}),
               execute: async () => undefined,
             },
@@ -213,21 +220,22 @@ describe("describeError", () => {
     expect(describeError(new NotFoundError("Missing"))).toBe("Missing");
     expect(describeError(new ConflictError("Already"))).toBe("Already");
     expect(describeError(new RateLimitError(42, "Not ready"))).toBe("Not ready. Try again in 42 second(s).");
-    expect(describeError(new ExternalServiceError("token leaked"))).toBe("Something went wrong. The error has been logged.");
+    expect(describeError(new ExternalServiceError("token leaked"))).toBe(
+      "Something went wrong. The error has been logged.",
+    );
     expect(describeError(new Error("boom"))).toBe("Something went wrong. The error has been logged.");
     expect(describeError("boom")).toBe("Something went wrong. The error has been logged.");
   });
 
   it("lists validation issues", () => {
-    const error = new ValidationError(
-      "Invalid options",
-      [
-        { path: ["user"], message: "must be a Discord ID" },
-        { path: ["points"], message: "Too big" },
-      ],
-    );
+    const error = new ValidationError("Invalid options", [
+      { path: ["user"], message: "must be a Discord ID" },
+      { path: ["points"], message: "Too big" },
+    ]);
     expect(describeError(error)).toBe("Invalid options: user: must be a Discord ID; points: Too big");
-    expect(describeError(new ValidationError("Duration must look like 30s"))).toBe("Duration must look like 30s");
+    expect(describeError(new ValidationError("Duration must look like 30s"))).toBe(
+      "Duration must look like 30s",
+    );
     expect(new AppError("FORBIDDEN", "hidden", { expose: false }).expose).toBe(false);
   });
 });
@@ -282,9 +290,10 @@ describe("interaction adapter", () => {
     expect(values).toEqual({ user: USER, reason: "Spamming invites", points: 3, severity: null });
   });
 
-  it("builds an invocation that defers before replying", async () => {
+  it("defers a private invocation before command work and edits the deferred reply", async () => {
     const interaction = fakeInteraction();
-    const invocation = toInvocation(interaction as unknown as ChatInputCommandInteraction<"cached">);
+    const invocation = await toInvocation(interaction as unknown as ChatInputCommandInteraction<"cached">);
+    expect(interaction.deferReply).toHaveBeenCalledWith({ flags: 64 });
     expect(invocation).toMatchObject({
       commandName: "mod",
       subcommand: "warn",
@@ -294,7 +303,7 @@ describe("interaction adapter", () => {
       values: { user: USER, reason: "Spamming invites", points: 3, severity: null },
     });
     await invocation!.reply({ content: "done", ephemeral: true });
-    expect(interaction.deferReply).toHaveBeenCalledWith({ flags: 64 });
+    expect(interaction.deferReply).toHaveBeenCalledTimes(1);
     expect(interaction.editReply).toHaveBeenCalledWith({
       content: "done",
       embeds: undefined,
@@ -302,20 +311,23 @@ describe("interaction adapter", () => {
     });
   });
 
-  it("replies only once when a command sends several messages", async () => {
+  it("defers once before a command sends several replies", async () => {
     const interaction = fakeInteraction();
-    const invocation = toInvocation(interaction as unknown as ChatInputCommandInteraction<"cached">);
+    const invocation = await toInvocation(interaction as unknown as ChatInputCommandInteraction<"cached">);
+    expect(interaction.deferReply).toHaveBeenCalledTimes(1);
     await invocation!.reply({ content: "first" });
     await invocation!.reply({ content: "second" });
     expect(interaction.deferReply).toHaveBeenCalledTimes(1);
     expect(interaction.editReply).toHaveBeenCalledTimes(2);
   });
 
-  it("ignores unknown commands and unknown subcommands", () => {
-    expect(toInvocation(fakeInteraction({ commandName: "nope" }) as never)).toBeNull();
+  it("ignores unknown commands and unknown subcommands", async () => {
+    await expect(toInvocation(fakeInteraction({ commandName: "nope" }) as never)).resolves.toBeNull();
     const plain = fakeInteraction({ commandName: "help", options: { getSubcommand: () => null } });
-    expect(toInvocation(plain as never)?.subcommand).toBeNull();
-    expect(toInvocation(fakeInteraction({ options: { getSubcommand: () => "nope" } }) as never)).toBeNull();
+    await expect(toInvocation(plain as never)).resolves.toMatchObject({ subcommand: null });
+    await expect(
+      toInvocation(fakeInteraction({ options: { getSubcommand: () => "nope" } }) as never),
+    ).resolves.toBeNull();
   });
 });
 
@@ -338,7 +350,9 @@ describe("commands:register", () => {
       clientId: "800000000000000001",
       guildId: "900000000000000001",
     });
-    expect(guild.lines.join("\n")).toContain(`Registered ${COMMAND_DEFINITIONS.length} command(s) (guild 900000000000000001).`);
+    expect(guild.lines.join("\n")).toContain(
+      `Registered ${COMMAND_DEFINITIONS.length} command(s) (guild 900000000000000001).`,
+    );
 
     const global = await runRegisterCommandsCommand(["--global"], { env, write: () => undefined, register });
     expect(global.exitCode).toBe(0);
@@ -357,7 +371,10 @@ describe("commands:register", () => {
     const unknown = await runRegisterCommandsCommand(["--force"], { env, write: () => undefined });
     expect(unknown.exitCode).toBe(2);
 
-    const misconfigured = await runRegisterCommandsCommand([], { env: { ...env, DISCORD_TOKEN: "short" }, write: () => undefined });
+    const misconfigured = await runRegisterCommandsCommand([], {
+      env: { ...env, DISCORD_TOKEN: "short" },
+      write: () => undefined,
+    });
     expect(misconfigured.exitCode).toBe(1);
     expect(misconfigured.lines.join("\n")).toContain("DISCORD_TOKEN");
 

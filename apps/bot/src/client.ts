@@ -46,7 +46,10 @@ export function createClient(options: { enableMessageContentIntent: boolean }): 
 
 /** Reads the declared options from an interaction. Missing options are null. */
 export function readOptionValues(
-  options: Pick<CommandInteractionOptionResolver, "getString" | "getInteger" | "getNumber" | "getBoolean" | "getUser" | "getChannel" | "getRole">,
+  options: Pick<
+    CommandInteractionOptionResolver,
+    "getString" | "getInteger" | "getNumber" | "getBoolean" | "getUser" | "getChannel" | "getRole"
+  >,
   declared: CommandOption[],
 ): OptionValues {
   const values: OptionValues = {};
@@ -82,15 +85,21 @@ export function readOptionValues(
  * Turns a discord.js interaction into the router's plain invocation.
  * Returns null when the command is not one the bot still knows.
  */
-export function toInvocation(
+export async function toInvocation(
   interaction: ChatInputCommandInteraction<"cached">,
   definitions: CommandDefinition[] = COMMAND_DEFINITIONS,
-): CommandInvocation | null {
+): Promise<CommandInvocation | null> {
   const definition = definitions.find((candidate) => candidate.name === interaction.commandName);
   if (!definition) return null;
   const subcommand = isPlainCommand(definition) ? null : interaction.options.getSubcommand(false);
   const leaf = resolveLeaf(definition, subcommand);
   if (!leaf) return null;
+
+  // Acknowledge before tenant lookup, authorization, and command execution.
+  // Discord expires unacknowledged interactions after three seconds.
+  if (!interaction.deferred && !interaction.replied) {
+    await interaction.deferReply({ flags: leaf.public ? undefined : MessageFlags.Ephemeral });
+  }
 
   const reply = async (payload: ReplyPayload): Promise<void> => {
     const body = {
@@ -99,11 +108,6 @@ export function toInvocation(
       // Command replies never ping: mentions are for display only.
       allowedMentions: payload.allowedMentions ?? { parse: [] },
     };
-    // Discord requires a first response within three seconds; deferring
-    // first keeps slow commands (a server ping, a bulk delete) working.
-    if (!interaction.deferred && !interaction.replied) {
-      await interaction.deferReply({ flags: payload.ephemeral ? MessageFlags.Ephemeral : undefined });
-    }
     await interaction.editReply(body);
   };
 
@@ -118,10 +122,7 @@ export function toInvocation(
   };
 }
 
-export function attachHandlers(
-  client: Client,
-  deps: { runtime: BotRuntime },
-): void {
+export function attachHandlers(client: Client, deps: { runtime: BotRuntime }): void {
   const { runtime } = deps;
   const onFailure = (event: string) => (error: unknown) =>
     runtime.logger.error({ err: error, event }, "gateway event failed");
@@ -138,18 +139,30 @@ export function attachHandlers(
 
   client.on(Events.InteractionCreate, (interaction) => {
     if (!interaction.isChatInputCommand() || !interaction.inCachedGuild()) return;
-    const invocation = toInvocation(interaction);
-    if (!invocation) {
-      void interaction
-        .reply({ content: "This command is no longer available.", flags: MessageFlags.Ephemeral })
-        .catch(onFailure("interaction"));
-      return;
-    }
-    void runtime
-      .handle(invocation.guildId, async (tenantRuntime) => {
+    const commandInteraction = interaction;
+    void (async () => {
+      const invocation = await toInvocation(commandInteraction);
+      if (!invocation) {
+        await commandInteraction.reply({
+          content: "This command is no longer available.",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const handled = await runtime.handle(invocation.guildId, async (tenantRuntime) => {
         await tenantRuntime.router.handle(invocation);
-      })
-      .catch(onFailure("interaction"));
+      });
+      if (!handled) {
+        await invocation.reply({ content: "Guardian is not configured for this server." });
+      }
+    })().catch((error: unknown) => {
+      onFailure("interaction")(error);
+      if (commandInteraction.deferred && !commandInteraction.replied) {
+        void commandInteraction
+          .editReply({ content: "Something went wrong while handling that command." })
+          .catch(onFailure("interactionReply"));
+      }
+    });
   });
 
   client.on(Events.GuildMemberAdd, (member) => {
@@ -200,7 +213,11 @@ export function attachHandlers(
     recent.delete(message.id);
     void runtime
       .handle(message.guildId, async (tenantRuntime) => {
-        await tenantRuntime.handlers.messageDelete({ messageId: message.id, channelId: message.channelId, cached });
+        await tenantRuntime.handlers.messageDelete({
+          messageId: message.id,
+          channelId: message.channelId,
+          cached,
+        });
       })
       .catch(onFailure("messageDelete"));
   });
@@ -216,16 +233,28 @@ export function attachHandlers(
       .catch(onFailure("messageBulkDelete"));
   });
 
-  client.on(Events.MessageUpdate, (_previous, message) => {
-    if (!message.inGuild()) return;
-    const cached = recent.get(message.id) ?? null;
-    remember(message.id, {
-      authorId: message.author.id,
-      content: message.content,
-      attachmentNames: [...message.attachments.values()].map((attachment) => attachment.name),
-    });
-    void runtime
-      .handle(message.guildId, async (tenantRuntime) => {
+  client.on(Events.MessageUpdate, (_previous, incoming) => {
+    void (async () => {
+      let message = incoming;
+      if (message.partial) {
+        try {
+          message = await message.fetch();
+        } catch (error) {
+          runtime.logger.warn(
+            { err: error, messageId: incoming.id, guildId: incoming.guildId },
+            "could not fetch partial message update; skipping it",
+          );
+          return;
+        }
+      }
+      if (!message.inGuild() || !message.author) return;
+      const cached = recent.get(message.id) ?? null;
+      remember(message.id, {
+        authorId: message.author.id,
+        content: message.content,
+        attachmentNames: [...message.attachments.values()].map((attachment) => attachment.name),
+      });
+      await runtime.handle(message.guildId, async (tenantRuntime) => {
         await tenantRuntime.handlers.messageUpdate({
           messageId: message.id,
           channelId: message.channelId,
@@ -233,8 +262,8 @@ export function attachHandlers(
           content: message.content,
           previousContent: cached?.content ?? null,
         });
-      })
-      .catch(onFailure("messageUpdate"));
+      });
+    })().catch(onFailure("messageUpdate"));
   });
 
   client.on(Events.MessageReactionAdd, (reaction, user) => {
