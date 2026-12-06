@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { runWithTenant } from "@guardian/database";
 import { requirePageSession } from "@/server/page";
 import { Badge } from "@/components/ui";
 
@@ -18,7 +19,19 @@ export default async function ServersPage({ searchParams }: { searchParams: Prom
   const message = params.install ? (INSTALL_MESSAGES[params.install] ?? INSTALL_MESSAGES.failed) : undefined;
   const rows = await Promise.all(
     session.tenants.map(async (entry) => {
-      const resolved = await services.entitlements.resolve(entry.tenant.id).catch(() => null);
+      const resolved = await runWithTenant(
+        {
+          tenantId: entry.tenant.id,
+          guildId: entry.tenant.guildId,
+          actor: {
+            id: session.user.discordId,
+            sessionId: session.session.id,
+            type: "discord",
+            purpose: "user",
+          },
+        },
+        () => services.entitlements.resolve(entry.tenant.id),
+      ).catch(() => null);
       return { ...entry, plan: resolved?.plan?.name ?? "No plan", entitlements: resolved };
     }),
   );

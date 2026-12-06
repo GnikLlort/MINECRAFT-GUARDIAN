@@ -1,6 +1,7 @@
 import { and, asc, count, desc, eq, gt, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { Database, DbExecutor } from "../client.js";
 import { auditLogs } from "../schema/admin.js";
+import { users } from "../schema/core.js";
 import {
   planEntitlements,
   plans,
@@ -274,6 +275,65 @@ export async function listTenantMembers(db: DbExecutor, tenantId: string): Promi
     .from(tenantMembers)
     .where(and(eq(tenantMembers.tenantId, tenantId), isNull(tenantMembers.revokedAt)))
     .orderBy(asc(tenantMembers.role), asc(tenantMembers.discordId));
+}
+
+export interface TenantMemberProfileRow extends TenantMemberRow {
+  username: string | null;
+  globalName: string | null;
+  avatarUrl: string | null;
+  lastLoginAt: Date | null;
+}
+
+/** Lists identity profiles only for members of the explicitly selected tenant. */
+export async function listTenantMembersWithProfiles(
+  tenantDb: DbExecutor,
+  authDb: DbExecutor,
+  tenantId: string,
+  filters: { search?: string; page?: number; pageSize?: number } = {},
+): Promise<{ items: TenantMemberProfileRow[]; total: number }> {
+  // Fetch membership through the tenant-data connection so PostgreSQL RLS
+  // remains the boundary. Only then read identity profiles for those IDs.
+  const members = await listTenantMembers(tenantDb, tenantId);
+  if (members.length === 0) return { items: [], total: 0 };
+  const profileRows = await authDb
+    .select({
+      discordId: users.discordId,
+      username: users.username,
+      globalName: users.globalName,
+      avatarUrl: users.avatarUrl,
+      lastLoginAt: users.lastLoginAt,
+    })
+    .from(users)
+    .where(
+      inArray(
+        users.discordId,
+        members.map((member) => member.discordId),
+      ),
+    );
+  const profiles = new Map(profileRows.map((profile) => [profile.discordId, profile]));
+  const search = filters.search?.toLocaleLowerCase();
+  const matching = members
+    .map((member) => {
+      const profile = profiles.get(member.discordId);
+      return {
+        ...member,
+        username: profile?.username ?? null,
+        globalName: profile?.globalName ?? null,
+        avatarUrl: profile?.avatarUrl ?? null,
+        lastLoginAt: profile?.lastLoginAt ?? null,
+      };
+    })
+    .filter(
+      (member) =>
+        !search ||
+        member.discordId.toLocaleLowerCase().includes(search) ||
+        member.username?.toLocaleLowerCase().includes(search) ||
+        member.globalName?.toLocaleLowerCase().includes(search),
+    );
+  const page = Math.max(1, filters.page ?? 1);
+  const pageSize = Math.min(100, Math.max(1, filters.pageSize ?? 25));
+  const start = (page - 1) * pageSize;
+  return { items: matching.slice(start, start + pageSize), total: matching.length };
 }
 
 /** Every live membership of one Discord account, across the tenants it can use. */

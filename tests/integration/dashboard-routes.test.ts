@@ -14,6 +14,7 @@ import {
   ensureTenant,
   tenantFeatureEntitlements,
   type Database,
+  users,
 } from "@guardian/database";
 import { DiscordOAuthClient } from "@guardian/discord";
 import { bootstrapOwner } from "@guardian/permissions";
@@ -414,6 +415,31 @@ describe("authentication", () => {
     expect(location.origin).toBe("https://discord.com");
     expect(location.searchParams.get("redirect_uri")).toBe(`${APP_URL}/api/auth/callback`);
     expect(location.searchParams.get("state")).toHaveLength(43);
+  });
+
+  it("looks up the OAuth callback state through the restricted identity database", async () => {
+    const start = await handleLogin(req("/api/auth/login"), deps);
+    const state = new URL(start.headers.get("location") ?? "").searchParams.get("state") ?? "";
+    const appDbWithoutIdentityReads = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === "select") {
+          return () => {
+            throw new Error("OAuth state lookup used the tenant-data database");
+          };
+        }
+        const value = Reflect.get(target, property, receiver) as unknown;
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const callbackDeps: RouteDeps = {
+      services: {
+        ...services,
+        database: { ...services.database, db: appDbWithoutIdentityReads },
+      },
+    };
+
+    const callback = await handleCallback(req(`/api/auth/callback?code=c&state=${state}`), callbackDeps);
+    expect(callback.status).toBe(303);
   });
 
   it("ignores a redirect target outside the application", async () => {
@@ -1847,6 +1873,57 @@ describe("community routes", () => {
 });
 
 describe("administration routes", () => {
+  it("keeps tenant members in the app connection and reads only their profiles through auth", async () => {
+    let appUserReads = 0;
+    let authUserReads = 0;
+    const proxyDatabase = (database: Database, onUsersRead: () => void, denyUsers: boolean): Database =>
+      new Proxy(database as object, {
+        get(target, property) {
+          const value = Reflect.get(target, property, target) as unknown;
+          if (property !== "select" || typeof value !== "function") return value;
+          return (...args: unknown[]) => {
+            const query = Reflect.apply(value, target, args) as object;
+            return new Proxy(query, {
+              get(builder, method) {
+                const builderValue = Reflect.get(builder, method, builder) as unknown;
+                if (method === "from" && typeof builderValue === "function") {
+                  return (table: unknown) => {
+                    if (table === users) {
+                      onUsersRead();
+                      if (denyUsers) throw new Error("The app connection must not query public.users");
+                    }
+                    return Reflect.apply(builderValue, builder, [table]);
+                  };
+                }
+                return typeof builderValue === "function" ? builderValue.bind(builder) : builderValue;
+              },
+            });
+          };
+        },
+      }) as Database;
+    const appDb = proxyDatabase(db, () => appUserReads++, true);
+    const authDb = proxyDatabase(db, () => authUserReads++, false);
+    const splitDeps: RouteDeps = {
+      services: {
+        ...services,
+        database: { ...services.database, db: appDb },
+        authDatabase: { ...services.authDatabase, db: authDb },
+      },
+    };
+    const owner = await login(OWNER);
+    const [administrators, members] = await runWithTenant({ tenantId: TEST_TENANT_ID, guildId: GUILD }, () =>
+      Promise.all([
+        handleListAdministrators(get(owner, "/api/admin/roles"), splitDeps),
+        handleListMembers(get(owner, "/api/admin/members"), splitDeps),
+      ]),
+    );
+
+    expect(administrators.status).toBe(200);
+    expect(members.status).toBe(200);
+    expect(appUserReads).toBe(0);
+    expect(authUserReads).toBeGreaterThan(0);
+  });
+
   it("keeps role management with the owner and revokes sessions on demotion", async () => {
     const admin = await login(ADMIN);
     expect((await handleListAdministrators(get(admin, "/api/admin/roles"), deps)).status).toBe(200);

@@ -11,10 +11,10 @@ import {
 import {
   backups as backupRecords,
   getPermissionOverrides,
-  listAdministrators,
   listAuditLogs,
+  listTenantAdministratorsWithProfiles,
+  listTenantMembersWithProfiles,
   listRoleHistory,
-  listUsers,
   permissionAssignments,
   revokeSession,
   scheduledJobs,
@@ -45,16 +45,18 @@ export function handleListAdministrators(request: Request, deps: RouteDeps): Pro
   return handle(deps, async () => {
     const guarded = await guard(request, deps, { permission: "members.view" });
     if (isResponse(guarded)) return guarded;
-    const db = deps.services.database.db;
-    const admins = await listAdministrators(db);
-    const overrides = await db
+    const tenantId = guarded.tenant?.id;
+    if (!tenantId) throw new AppError("CONFLICT", "Select a server first", { statusCode: 409, expose: true });
+    const authDb = deps.services.authDatabase.db;
+    const admins = await listTenantAdministratorsWithProfiles(deps.services.database.db, authDb, tenantId);
+    const overrides = await deps.services.database.db
       .select({
         discordId: permissionAssignments.discordId,
         permission: permissionAssignments.permission,
         effect: permissionAssignments.effect,
       })
       .from(permissionAssignments)
-      .where(isNull(permissionAssignments.revokedAt));
+      .where(and(eq(permissionAssignments.tenantId, tenantId), isNull(permissionAssignments.revokedAt)));
     const byDiscordId = new Map<string, { permission: string; effect: string }[]>();
     for (const row of overrides) {
       const list = byDiscordId.get(row.discordId) ?? [];
@@ -62,7 +64,10 @@ export function handleListAdministrators(request: Request, deps: RouteDeps): Pro
       byDiscordId.set(row.discordId, list);
     }
     return json({
-      items: admins.map((admin) => ({ ...admin, overrides: byDiscordId.get(admin.discordId) ?? [] })),
+      items: admins.map((admin) => ({
+        ...admin,
+        overrides: byDiscordId.get(admin.discordId) ?? [],
+      })),
       permissions: PERMISSIONS,
     });
   });
@@ -171,12 +176,19 @@ export function handleListMembers(request: Request, deps: RouteDeps): Promise<Re
     const guarded = await guard(request, deps, { permission: "members.view" });
     if (isResponse(guarded)) return guarded;
     const url = new URL(request.url);
+    const tenantId = guarded.tenant?.id;
+    if (!tenantId) throw new AppError("CONFLICT", "Select a server first", { statusCode: 409, expose: true });
     return json(
-      await listUsers(deps.services.database.db, {
-        search: queryString(url, "search"),
-        page: queryInt(url, "page", 1, 1, 1000),
-        pageSize: queryInt(url, "pageSize", 25, 1, 100),
-      }),
+      await listTenantMembersWithProfiles(
+        deps.services.database.db,
+        deps.services.authDatabase.db,
+        tenantId,
+        {
+          search: queryString(url, "search"),
+          page: queryInt(url, "page", 1, 1, 1000),
+          pageSize: queryInt(url, "pageSize", 25, 1, 100),
+        },
+      ),
     );
   });
 }
