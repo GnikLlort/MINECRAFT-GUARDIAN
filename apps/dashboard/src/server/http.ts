@@ -162,7 +162,16 @@ export async function guard(
       { status: 403 },
     );
   }
-  if (!options.platformOnly && session.tenant && !session.permissions.includes("dashboard.view")) {
+  // Tenant-optional routes include server selection and bot installation.
+  // They must remain usable when the session has selected a tenant the user
+  // cannot administer; Discord/OAuth and the target tenant's permissions are
+  // checked by those flows independently.
+  if (
+    !options.platformOnly &&
+    !options.tenantOptional &&
+    session.tenant &&
+    !session.permissions.includes("dashboard.view")
+  ) {
     return json(
       { error: { code: "FORBIDDEN", message: "Dashboard access requires a server role" } },
       { status: 403 },
