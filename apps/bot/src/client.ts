@@ -77,6 +77,11 @@ export function readOptionValues(
         values[option.name] = options.getRole(option.name)?.id ?? null;
         break;
     }
+    // Discord.js returns null for an omitted optional option. Zod optional()
+    // schemas expect undefined (not null), so normalize the adapter value.
+    if (option.required === false && values[option.name] === null) {
+      delete values[option.name];
+    }
   }
   return values;
 }

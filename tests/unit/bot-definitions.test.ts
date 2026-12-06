@@ -286,8 +286,14 @@ describe("interaction adapter", () => {
       { name: "reason", description: "Why", type: "string" },
       { name: "points", description: "Points", type: "integer" },
       { name: "severity", description: "Severity", type: "string" },
+      { name: "optionalUser", description: "Optional member", type: "user", required: false },
     ]);
-    expect(values).toEqual({ user: USER, reason: "Spamming invites", points: 3, severity: null });
+    expect(values).toEqual({
+      user: USER,
+      reason: "Spamming invites",
+      points: 3,
+      severity: null,
+    });
   });
 
   it("defers a private invocation before command work and edits the deferred reply", async () => {
@@ -300,7 +306,7 @@ describe("interaction adapter", () => {
       userId: "300000000000000003",
       channelId: "920000000000000002",
       guildId: "900000000000000001",
-      values: { user: USER, reason: "Spamming invites", points: 3, severity: null },
+      values: { user: USER, reason: "Spamming invites", points: 3 },
     });
     await invocation!.reply({ content: "done", ephemeral: true });
     expect(interaction.deferReply).toHaveBeenCalledTimes(1);

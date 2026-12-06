@@ -138,7 +138,7 @@ export const minecraftCommand: CommandDefinition = {
             buildEmbed({
               title: `${server.name} check history`,
               description: lines.length
-                ? lines.join("\\n")
+                ? lines.join("\n")
                 : `No checks recorded in the last ${input.days} day(s).`,
               color: EMBED_COLORS.info,
               fields: [
@@ -174,7 +174,7 @@ export const minecraftCommand: CommandDefinition = {
                 const reason = incident.failureReason ? ` — ${incident.failureReason.slice(0, 180)}` : "";
                 return `<t:${start}:R>${end}${reason}`;
               })
-              .join("\\n")
+              .join("\n")
           : "No incidents have been recorded.";
         await io.reply({
           embeds: [
