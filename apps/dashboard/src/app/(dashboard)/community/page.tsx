@@ -80,7 +80,7 @@ export default async function CommunityPage() {
                               label="Close"
                               url={`/api/community/tickets/${ticket.id}`}
                               body={{ action: "close", reason: "Closed from the dashboard" }}
-                              confirm="Close this ticket and post the transcript?"
+                              confirm="Close this ticket? The transcript will be saved to the ticket record."
                             />
                           )}
                           {ticket.status === "closed" && (

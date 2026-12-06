@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   currentGuildId,
   addTicketEvent,
@@ -9,9 +10,11 @@ import {
   listOpenTicketsForOwner,
   listTicketMessages,
   listTickets,
+  requireTenantId,
   updateTicket,
   writeAuditLog,
   type Database,
+  type DbExecutor,
   type SettingsRepository,
   type TicketMessageRow,
   type TicketRow,
@@ -42,6 +45,14 @@ export interface TicketServiceOptions {
 const OWNER_OPEN = ["ViewChannel", "SendMessages", "ReadMessageHistory", "AttachFiles"];
 const OWNER_CLOSED = ["ViewChannel", "ReadMessageHistory"];
 const STAFF_OPEN = ["ViewChannel", "SendMessages", "ReadMessageHistory", "AttachFiles", "ManageMessages"];
+const BOT_TICKET_ACCESS = ["ViewChannel", "SendMessages", "ReadMessageHistory", "AttachFiles"];
+
+async function lockOpenTicketLimit(db: DbExecutor, ownerId: string): Promise<void> {
+  const tenantId = await requireTenantId(db);
+  await db.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext('guardian.ticket_open_limit'), hashtext(${`${tenantId}:${ownerId}`}))`,
+  );
+}
 
 /**
  * Support tickets backed by one Discord channel each.
@@ -64,17 +75,19 @@ export class TicketService {
     const subject = sanitizePlainText(input.subject, 100);
     if (subject.length < 3) throw new ValidationError("Subject must be at least 3 characters");
 
-    const open = await listOpenTicketsForOwner(db, input.ownerId);
-    if (open.length >= config.tickets.maxOpenPerMember) {
-      throw new ConflictError(`You already have ${open.length} open ticket(s)`);
-    }
-
-    const ticket = await createTicket(db, {
-      guildId: currentGuildId() ?? this.options.guildId,
-      type: input.type,
-      ownerDiscordId: input.ownerId,
-      subject,
-      staffDiscordIds: config.tickets.staffRoleIds,
+    const ticket = await db.transaction(async (tx) => {
+      await lockOpenTicketLimit(tx, input.ownerId);
+      const open = await listOpenTicketsForOwner(tx, input.ownerId);
+      if (open.length >= config.tickets.maxOpenPerMember) {
+        throw new ConflictError(`You already have ${open.length} open ticket(s)`);
+      }
+      return createTicket(tx, {
+        guildId: currentGuildId() ?? this.options.guildId,
+        type: input.type,
+        ownerDiscordId: input.ownerId,
+        subject,
+        staffDiscordIds: config.tickets.staffRoleIds,
+      });
     });
     const channelId = await this.createChannel(ticket, input.ownerId, config);
 
@@ -143,29 +156,43 @@ export class TicketService {
 
   private async createChannel(ticket: TicketRow, ownerId: string, config: CommunityConfig): Promise<string> {
     const { db, discord } = this.options;
+    let createdChannelId: string | null = null;
     try {
+      const bot = await discord.getBotUser();
       const channel = await discord.createChannel({
         name: `ticket-${ticket.number}`,
         type: DISCORD_CHANNEL_TYPE.GUILD_TEXT,
         parentId: config.tickets.categoryId,
         topic: `${ticket.type} ticket #${ticket.number} for ${ownerId}`.slice(0, 1024),
         reason: "Guardian ticket",
-        // Hidden from everyone, visible to the owner and to the staff roles.
+        // Hidden from everyone, visible to the bot, owner and configured staff roles.
         permissionOverwrites: [
           { id: currentGuildId() ?? this.options.guildId, type: "role", allow: [], deny: ["ViewChannel"] },
+          { id: bot.id, type: "member", allow: BOT_TICKET_ACCESS, deny: [] },
           { id: ownerId, type: "member", allow: OWNER_OPEN, deny: [] },
           ...config.tickets.staffRoleIds.map((roleId) => ({ id: roleId, type: "role" as const, allow: STAFF_OPEN, deny: [] })),
         ],
       });
+      createdChannelId = channel.id;
       await discord.sendChannelMessage(channel.id, {
         content: `<@${ownerId}> your ticket **#${ticket.number}** is open. Staff will reply here.`,
         allowedMentions: { users: [ownerId] },
       });
       return channel.id;
     } catch (error) {
-      // Never leave a ticket row without its channel: the member would be
-      // blocked by the open-ticket limit for a ticket that does not exist.
-      await deleteTicket(db, ticket.id);
+      // Compensate both sides if Discord channel setup only partially succeeds.
+      // Cleanup failures are logged without masking the original error.
+      if (createdChannelId) {
+        await discord.deleteChannel(createdChannelId, "Guardian ticket setup failed").catch((cleanupError: unknown) =>
+          this.options.logger.error(
+            { err: cleanupError, ticketId: ticket.id, channelId: createdChannelId },
+            "failed to remove incomplete ticket channel",
+          ),
+        );
+      }
+      await deleteTicket(db, ticket.id).catch((cleanupError: unknown) =>
+        this.options.logger.error({ err: cleanupError, ticketId: ticket.id }, "failed to remove incomplete ticket row"),
+      );
       throw error;
     }
   }
@@ -227,9 +254,27 @@ export class TicketService {
 
   async reopen(input: { ticketId: string; actorId: string }): Promise<TicketRow> {
     const { db, discord } = this.options;
-    const ticket = await getTicketById(db, input.ticketId);
-    if (!ticket) throw new NotFoundError("Ticket not found");
-    if (ticket.status !== "closed") throw new ConflictError("Only closed tickets can be reopened");
+    const config = await this.getConfig();
+    const { ticket, updated } = await db.transaction(async (tx) => {
+      const existing = await getTicketById(tx, input.ticketId);
+      if (!existing) throw new NotFoundError("Ticket not found");
+      await lockOpenTicketLimit(tx, existing.ownerDiscordId);
+      const current = await getTicketById(tx, input.ticketId);
+      if (!current) throw new NotFoundError("Ticket not found");
+      if (current.status !== "closed") throw new ConflictError("Only closed tickets can be reopened");
+      const open = await listOpenTicketsForOwner(tx, current.ownerDiscordId);
+      if (open.length >= config.tickets.maxOpenPerMember) {
+        throw new ConflictError(`You already have ${open.length} open ticket(s)`);
+      }
+      const reopened = await updateTicket(tx, current.id, {
+        status: "open",
+        reopenedAt: new Date(),
+        closedBy: null,
+        closedAt: null,
+      });
+      if (!reopened) throw new NotFoundError("Ticket not found");
+      return { ticket: current, updated: reopened };
+    });
     if (ticket.channelId) {
       await discord.setChannelOverwrite(
         ticket.channelId,
@@ -239,9 +284,7 @@ export class TicketService {
         "Guardian ticket reopened",
       );
     }
-    const updated = await updateTicket(db, ticket.id, { status: "open", reopenedAt: new Date(), closedBy: null, closedAt: null });
     await addTicketEvent(db, { ticketId: ticket.id, actorDiscordId: input.actorId, eventType: "reopened" });
-    if (!updated) throw new NotFoundError("Ticket not found");
     await this.notify(
       "tickets.support_activity",
       `ticket-reopened:${ticket.id}`,
@@ -298,10 +341,11 @@ export class TicketService {
     const messages = await listTicketMessages(this.options.db, ticket.id);
     const header = `Ticket #${ticket.number} (${ticket.type})\nSubject: ${ticket.subject}\nOpened: ${ticket.createdAt.toISOString()}\n\n`;
     const body = messages
-      .map(
-        (message) =>
-          `[${message.createdAt.toISOString()}] ${message.authorIsStaff ? "STAFF" : "USER"} ${message.authorDiscordId}: ${message.content}`,
-      )
+      .map((message) => {
+        const entry = `[${message.createdAt.toISOString()}] ${message.authorIsStaff ? "STAFF" : "USER"} ${message.authorDiscordId}: ${message.content}`;
+        const attachments = message.attachments.map((attachment) => `  Attachment: ${attachment.name} — ${attachment.url}`);
+        return [entry, ...attachments].join("\n");
+      })
       .join("\n");
     return `${header}${body}`.slice(0, 500_000);
   }

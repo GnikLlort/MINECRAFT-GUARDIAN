@@ -87,13 +87,14 @@ export async function createTicket(
   return row;
 }
 
-export async function getTicketById(db: Database, id: string): Promise<TicketRow | null> {
+export async function getTicketById(db: DbExecutor, id: string): Promise<TicketRow | null> {
   const tenantId = await requireTenantId(db);
-  return (
-    (await db.query.tickets.findFirst({
-      where: and(eq(tickets.id, id), eq(tickets.tenantId, tenantId)),
-    })) ?? null
-  );
+  const rows = await db
+    .select()
+    .from(tickets)
+    .where(and(eq(tickets.id, id), eq(tickets.tenantId, tenantId)))
+    .limit(1);
+  return rows[0] ?? null;
 }
 
 export async function getTicketByChannel(db: Database, channelId: string): Promise<TicketRow | null> {
@@ -106,7 +107,7 @@ export async function getTicketByChannel(db: Database, channelId: string): Promi
 }
 
 /** Open or claimed tickets owned by a member, newest first. */
-export async function listOpenTicketsForOwner(db: Database, ownerDiscordId: string): Promise<TicketRow[]> {
+export async function listOpenTicketsForOwner(db: DbExecutor, ownerDiscordId: string): Promise<TicketRow[]> {
   const tenantId = await requireTenantId(db);
   return db
     .select()
@@ -194,7 +195,7 @@ export async function addTicketMessage(
   return row;
 }
 
-export async function listTicketMessages(db: Database, ticketId: string): Promise<TicketMessageRow[]> {
+export async function listTicketMessages(db: DbExecutor, ticketId: string): Promise<TicketMessageRow[]> {
   const tenantId = await requireTenantId(db);
   return db
     .select()

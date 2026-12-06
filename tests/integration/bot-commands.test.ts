@@ -503,7 +503,7 @@ describe("/ticket", () => {
       subject: "Cannot connect to the server",
     });
     expect(opened.embeds[0]?.title).toBe("Ticket #1 opened");
-    expect(opened.last?.ephemeral).toBe(false);
+    expect(opened.last?.ephemeral).toBe(true);
     const [ticket] = await db.select().from(tickets);
     const channelId = ticket?.channelId ?? "";
     expect(channelId).not.toBe("");

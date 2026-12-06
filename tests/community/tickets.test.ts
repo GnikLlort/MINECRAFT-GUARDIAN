@@ -98,6 +98,10 @@ describe("TicketService.open", () => {
     expect(owner?.allow).toContain("SendMessages");
     expect(staff?.type).toBe("role");
     expect(staff?.allow).toContain("ManageMessages");
+    const bot = overwrites.find((entry) => entry.id === "999999999999999999");
+    expect(bot?.type).toBe("member");
+    expect(bot?.allow).toContain("ViewChannel");
+    expect(bot?.allow).toContain("SendMessages");
 
     const channel = await discord.getChannel(ticket.channelId ?? "");
     expect(channel?.parentId).toBe(CATEGORY);
@@ -135,6 +139,26 @@ describe("TicketService.open", () => {
       service.open({ ownerId: MEMBER, type: "general", subject: "Cannot connect", actorId: MEMBER }),
     ).rejects.toBeInstanceOf(ExternalServiceError);
     expect(await db.select().from(tickets)).toHaveLength(0);
+  });
+
+  it("deletes the channel and ticket if sending the opening message fails", async () => {
+    discord.failures.set("sendChannelMessage", new ExternalServiceError("Discord send failed"));
+    await expect(
+      service.open({ ownerId: MEMBER, type: "general", subject: "Cannot connect", actorId: MEMBER }),
+    ).rejects.toBeInstanceOf(ExternalServiceError);
+    expect(discord.channels.size).toBe(0);
+    expect(await db.select().from(tickets)).toHaveLength(0);
+  });
+
+  it("enforces the open-ticket limit across concurrent ticket opens", async () => {
+    const results = await Promise.allSettled([
+      service.open({ ownerId: MEMBER, type: "general", subject: "First issue", actorId: MEMBER }),
+      service.open({ ownerId: MEMBER, type: "technical", subject: "Second issue", actorId: MEMBER }),
+      service.open({ ownerId: MEMBER, type: "general", subject: "Third issue", actorId: MEMBER }),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(2);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect(await db.select().from(tickets)).toHaveLength(2);
   });
 });
 
@@ -186,6 +210,7 @@ describe("ticket lifecycle", () => {
     expect(closed.status).toBe("closed");
     expect(closed.closeReason).toBe("Resolved");
     expect(closed.transcript).toContain("USER 500000000000000005: I was banned by mistake");
+    expect(closed.transcript).toContain("Attachment: proof.png — https://cdn.example/proof.png");
     expect(closed.transcript).toContain("STAFF 300000000000000003: Looking into it");
 
     const overwrites = await discord.getChannelOverwrites(channelId);
@@ -215,6 +240,24 @@ describe("ticket lifecycle", () => {
 
     const { messages } = await service.get(ticket.id);
     expect(messages).toHaveLength(2);
+  });
+
+  it("enforces the open-ticket limit when reopening a closed ticket", async () => {
+    const closed = await service.open({
+      ownerId: MEMBER,
+      type: "general",
+      subject: "Closed issue",
+      actorId: MEMBER,
+    });
+    await service.close({ ticketId: closed.id, actorId: STAFF, reason: "Resolved" });
+    await service.open({ ownerId: MEMBER, type: "general", subject: "Current issue one", actorId: MEMBER });
+    await service.open({ ownerId: MEMBER, type: "technical", subject: "Current issue two", actorId: MEMBER });
+
+    await expect(service.reopen({ ticketId: closed.id, actorId: MEMBER })).rejects.toBeInstanceOf(
+      ConflictError,
+    );
+    const [stillClosed] = await db.select().from(tickets).where(eq(tickets.id, closed.id));
+    expect(stillClosed?.status).toBe("closed");
   });
 
   it("reports unknown tickets", async () => {
